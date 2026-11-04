@@ -1,0 +1,25 @@
+CUB header copyright notices shipped with CUDA Toolkit 13.3 / CCCL 3.3.3.
+Collected conservatively from the unmodified installed CUB headers.
+CUB is under BSD-3-Clause; see NVIDIA-CCCL-3.3.3.txt for the complete license.
+
+Copyright (c) 2011, Duane Merrill. All rights reserved.
+Copyright (c) 2011-2016, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2018, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2020, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2021, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2022, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2023, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2024, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2025, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2011-2026, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2021, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2022, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2023, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2023-2024, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2024, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved.
+Copyright (c) 2025, NVIDIA CORPORATION. All rights reserved. SPDX-License-Identifier:
+Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c), NVIDIA CORPORATION. All rights reserved.
