@@ -138,6 +138,79 @@ struct Result {
   std::string status, method;
   std::vector<std::string> evidence;
 };
+struct LucasPair {
+  Z u, v, q;
+};
+static LucasPair lucas_pair_power(Engine &e, const LucasPair &base,
+                                  const Z &index, const Z &D,
+                                  const std::string &label) {
+  if (e.gpu) {
+    auto stage_start = Clock::now();
+    auto r = e.gpu->lucas_pair_power(
+        base.u, base.v, base.q, index, D,
+        [&](unsigned done, unsigned total) {
+          if (stopped)
+            throw std::runtime_error("interrupted; no result claimed");
+          if (!e.o.quiet && seconds(e.last) >= e.o.progress_interval) {
+            std::cerr << "Lucas progress " << done << '/' << total
+                      << " bits, elapsed " << seconds(e.o.started)
+                      << " s, stage ETA "
+                      << (total - done) * seconds(stage_start) / done
+                      << " s [" << label << "]\n";
+            e.last = Clock::now();
+          }
+        });
+    if (e.o.verify) {
+      Options cpu_options = e.o;
+      cpu_options.backend = "cpu";
+      cpu_options.quiet = true;
+      Engine cpu_engine(e.n, cpu_options);
+      LucasPair ref = lucas_pair_power(cpu_engine, base, index, D, label);
+      if (r.u != ref.u || r.v != ref.v || r.q != ref.q)
+        throw std::runtime_error("CPU Lucas pair MISMATCH; result invalid");
+    }
+    return {r.u, r.v, r.q};
+  }
+  if (index <= 0)
+    throw std::runtime_error("Lucas index must be positive");
+  auto half = [&](const Z &x) -> Z {
+    Z y = cp::mod(x, e.n);
+    if ((y & 1) != 0)
+      y += e.n;
+    return Z(y >> 1);
+  };
+  auto add = [&](const LucasPair &a, const LucasPair &b) {
+    return LucasPair{
+        half(e.multiply(a.u, b.v) + e.multiply(b.u, a.v)),
+        half(e.multiply(a.v, b.v) +
+             e.multiply(D, e.multiply(a.u, b.u))),
+        e.multiply(a.q, b.q)};
+  };
+  auto twice = [&](const LucasPair &a) {
+    return LucasPair{e.multiply(a.u, a.v),
+                     cp::mod(e.multiply(a.v, a.v) - 2 * a.q, e.n),
+                     e.multiply(a.q, a.q)};
+  };
+  LucasPair result{0, 2, 1};
+  unsigned total = cp::bits(index);
+  auto start = Clock::now();
+  for (unsigned j = total; j > 0; --j) {
+    if (stopped)
+      throw std::runtime_error("interrupted; no result claimed");
+    result = twice(result);
+    if (boost::multiprecision::bit_test(index, j - 1))
+      result = add(result, base);
+    if (!e.o.quiet && seconds(e.last) >= e.o.progress_interval) {
+      unsigned done = total - j + 1;
+      std::cerr << "Lucas progress " << done << '/' << total
+                << " bits, elapsed " << seconds(e.o.started)
+                << " s, stage ETA " << (total - done) * seconds(start) / done
+                << " s [" << label << "]\n";
+      e.last = Clock::now();
+    }
+  }
+  return result;
+}
 static Z lucasU(Engine &e, const Z &index, int P, int Q) {
   Z U = 0, V = 2, Qk = 1, D = Z(P) * P - 4 * Q;
   auto half = [&](Z x) {
@@ -168,6 +241,8 @@ static Z lucasU(Engine &e, const Z &index, int P, int Q) {
   }
   return U;
 }
+static LucasPair lucas_index_one(int P, int Q) { return LucasPair{1, P, Q}; }
+
 static Result pocklington(Engine &e, const cp::Side &s) {
   Result r{"UNPROVEN", "Pocklington N-1 (shared exponent tree)", {}};
   if (s.F * s.F <= e.n) {
@@ -306,52 +381,166 @@ static Result pocklington(Engine &e, const cp::Side &s) {
   return r;
 }
 static Result morrison(Engine &e, const cp::Side &s) {
-  Result r{"UNPROVEN", "Morrison N+1", {}};
+  Result r{"UNPROVEN", "Morrison N+1 (shared Lucas tree)", {}};
   if ((s.F - 1) * (s.F - 1) <= e.n) {
     r.evidence.push_back("insufficient proven factorization: (F-1)^2 <= N");
     return r;
   }
-  for (int attempt = 0; attempt < 64; ++attempt) {
-    int P = 1;
-    int d = (5 + 2 * attempt) * (attempt % 2 ? -1 : 1);
-    int Q = (1 - d) / 4;
-    Z D = d;
-    Z g = cp::gcd(2 * Q * D, e.n);
+  // Include a factor reserve: certify any successful subset from this one
+  // sequence, rather than rerunning the large root when a small q fails.
+  const Z reserve_bound = e.n * e.n * e.n;
+  cp::Side selected = s;
+  selected.F = 1;
+  selected.factors.clear();
+  auto candidates = s.factors;
+  std::sort(candidates.begin(), candidates.end(), [](const cp::Factor &a,
+                                                    const cp::Factor &b) {
+    return uint64_t(cp::bits(a.q)) * a.exponent >
+           uint64_t(cp::bits(b.q)) * b.exponent;
+  });
+  for (const auto &f : candidates)
+    if (f.proven || f.assumed) {
+      selected.factors.push_back(f);
+      selected.F *= cp::powz(f.q, f.exponent);
+      Z square = selected.F * selected.F;
+      if (square * square > reserve_bound)
+        break;
+    }
+  std::vector<cp::Factor> pending;
+  for (const auto &f : selected.factors)
+    if (f.proven || f.assumed)
+      pending.push_back(f);
+  if (pending.empty())
+    return r;
+  bool needs2 = false;
+  for (const auto &f : pending)
+    needs2 |= f.q == 2;
+  unsigned tested_rounds = 0;
+  auto search_start = Clock::now();
+  for (int attempt = 0; attempt < 1000000; ++attempt) {
+    if (stopped)
+      throw std::runtime_error("interrupted; no result claimed");
+    if (tested_rounds >= 64 || seconds(search_start) > 10.0)
+      break;
+    int P, Q;
+    Z D;
+    if ((e.n & 3) == 3) {
+      P = attempt + 1;
+      Q = -1;
+      D = Z(P) * P + 4;
+    } else {
+      P = 1;
+      int d = (5 + 2 * attempt) * (attempt % 2 ? -1 : 1);
+      Q = (1 - d) / 4;
+      D = d;
+    }
+    Z g = cp::gcd(Z(2) * Q * D, e.n);
     if (g > 1 && g < e.n) {
       r.status = "COMPOSITE";
       r.evidence.push_back("nontrivial discriminant gcd");
       return r;
     }
-    if (g != 1 || jacobi(D, e.n) != -1)
+    if (g != 1 || (needs2 && jacobi(Z(Q), e.n) != -1) ||
+        jacobi(D, e.n) != -1)
       continue;
-    if (lucasU(e, e.n + 1, P, Q) != 0) {
+    ++tested_rounds;
+    if (!e.o.quiet)
+      std::cerr << "Morrison round=" << tested_rounds << " P=" << P
+                << " Q=" << Q << " D=" << D
+                << ", selected factors=" << pending.size()
+                << "; shared Lucas tree\n";
+    auto proof_start = Clock::now();
+
+    // Build a product tree over the distinct selected prime divisors.  A
+    // Lucas pair at index (N+1)/product(root) can be lifted down the tree:
+    // multiplying an index by the sibling product reaches each leaf index
+    // (N+1)/q.  This replaces one full Lucas exponentiation per q.
+    std::vector<Z> products(4 * pending.size());
+    std::vector<LucasPair> leaves(pending.size());
+    std::function<void(size_t, size_t, size_t)> build =
+        [&](size_t i, size_t l, size_t h) {
+          if (h - l == 1) {
+            products[i] = pending[l].q;
+            return;
+          }
+          size_t m = (l + h) / 2;
+          build(2 * i, l, m);
+          build(2 * i + 1, m, h);
+          products[i] = products[2 * i] * products[2 * i + 1];
+        };
+    build(1, 0, pending.size());
+    Z np1 = e.n + 1;
+    if (np1 % products[1] != 0)
+      throw std::runtime_error("proof factor product does not divide N+1");
+
+    LucasPair one = lucas_index_one(P, Q);
+    LucasPair root = lucas_pair_power(
+        e, one, np1 / products[1], D, "Morrison root");
+
+    std::function<void(size_t, size_t, size_t, const LucasPair &)> descend =
+        [&](size_t i, size_t l, size_t h, const LucasPair &x) {
+          if (h - l == 1) {
+            leaves[l] = x;
+            return;
+          }
+          size_t m = (l + h) / 2;
+          LucasPair next = lucas_pair_power(
+              e, x, products[2 * i + 1], D, "Morrison branch");
+          descend(2 * i, l, m, next);
+          next = lucas_pair_power(e, x, products[2 * i], D,
+                                  "Morrison branch");
+          descend(2 * i + 1, m, h, next);
+        };
+    descend(1, 0, pending.size(), root);
+    size_t cheapest = 0;
+    for (size_t j = 1; j < pending.size(); ++j)
+      if (pending[j].q < pending[cheapest].q)
+        cheapest = j;
+    // A leaf is Pair((N+1)/q); lifting by q supplies the full
+    // U_(N+1) condition without scanning a second full-size exponent.
+    LucasPair full = lucas_pair_power(e, leaves[cheapest], pending[cheapest].q,
+                                      D, "Morrison full check");
+    if (full.u != 0) {
       r.status = "COMPOSITE";
       r.evidence.push_back("Lucas U_(N+1) != 0; P=" + std::to_string(P) +
                            " Q=" + std::to_string(Q));
       return r;
     }
-    bool good = true;
-    for (auto &f : s.factors)
-      if (f.proven || f.assumed) {
-        g = cp::gcd(lucasU(e, (e.n + 1) / f.q, P, Q), e.n);
-        if (g > 1 && g < e.n) {
-          r.status = "COMPOSITE";
-          r.evidence.push_back("nontrivial Lucas gcd");
-          return r;
-        }
-        if (g != 1) {
-          good = false;
-          break;
-        }
+
+    Z certified = 1;
+    bool conditional = false;
+    std::vector<cp::Factor> certified_factors;
+    for (size_t j = 0; j < pending.size(); ++j) {
+      g = cp::gcd(leaves[j].u, e.n);
+      if (g > 1 && g < e.n) {
+        r.status = "COMPOSITE";
+        r.evidence.push_back("nontrivial Lucas gcd");
+        return r;
       }
-    if (good) {
+      if (g != 1) {
+        if (!e.o.quiet)
+          std::cerr << "unused q=0x" << hex(pending[j].q)
+                    << ": Lucas residue=0 in current sequence\n";
+        continue;
+      }
+      certified *= cp::powz(pending[j].q, pending[j].exponent);
+      certified_factors.push_back(pending[j]);
+      if ((certified - 1) * (certified - 1) > e.n)
+        break;
+    }
+    search_start += Clock::now() - proof_start;
+    if ((certified - 1) * (certified - 1) > e.n) {
       r.status = "PRIME";
-      for (auto &f : s.factors)
-        if (f.assumed)
-          r.status = "PRIME_ASSUMING_HELPERS";
-      r.evidence.push_back("P=" + std::to_string(P) +
-                           " Q=" + std::to_string(Q) +
-                           "; U_(N+1)=0; all factor gcds=1; (F-1)^2>N");
+      for (const auto &f : certified_factors) {
+        conditional |= f.assumed;
+        r.evidence.push_back("q=0x" + hex(f.q) +
+                             " exponent=" + std::to_string(f.exponent) +
+                             " P=" + std::to_string(P) +
+                             " Q=" + std::to_string(Q));
+      }
+      if (conditional)
+        r.status = "PRIME_ASSUMING_HELPERS";
+      r.evidence.push_back("U_(N+1)=0; certified same-sequence factor gcds=1; (F-1)^2>N; rounds=" + std::to_string(tested_rounds));
       return r;
     }
   }
@@ -491,7 +680,7 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     }
     if ((selected == "morrison" || selected == "recursive-morrison")) {
       prove_factors(plan.plus);
-      auto r = morrison(e, cp::proof_subset(plan.plus, n, 1));
+      auto r = morrison(e, plan.plus);
       if (r.status != "UNPROVEN" || o.mode == "morrison")
         return r;
     }
@@ -733,7 +922,7 @@ static int run(const std::string &s, Options o) {
     record << json(r.evidence[i]);
   }
   record << "],\"expression\":" << json(s)
-         << ",\"version\":\"0.1.1\",\"completed_unix_seconds\":"
+         << ",\"version\":\"0.1.2\",\"completed_unix_seconds\":"
          << std::time(nullptr) << '}';
   const std::string full = record.str();
   if (!o.output)
@@ -861,11 +1050,11 @@ int main(int argc, char **argv) {
         if (o.bases.empty())
           throw std::runtime_error("empty bases");
       } else if (a == "--version") {
-        std::cout << "CudaPrimeProver 0.1.1 (experimental exact NTT)\n";
+        std::cout << "CudaPrimeProver 0.1.2 (experimental exact NTT)\n";
         return 0;
       } else if (a == "--help" || a == "-h") {
         std::cout
-            << "CudaPrimeProver 0.1.1\n--expr EXPR | --file FILE | --batch "
+            << "CudaPrimeProver 0.1.2\n--expr EXPR | --file FILE | --batch "
                "FILE\n--backend cuda|cpu --device N --algorithm "
                "auto|mr|fermat|prove|proth|pocklington|morrison\n--plan "
                "--factor EXPR (repeatable)\n--factors FILE (+/- EXPR per line) "

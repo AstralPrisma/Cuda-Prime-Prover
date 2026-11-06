@@ -104,6 +104,36 @@ __global__ void fused_stages_1024(U *f, const U *w, int n, bool inverse) {
   else
     local_stages<P1>(f, w, data, n, inverse, 1);
 }
+// Small transforms fit entirely in one shared-memory tile per plane.
+template <U p, int TILE>
+__device__ __forceinline__ void small_local_stages(U *f, const U *w,
+                                                  U *data, bool inverse,
+                                                  int plane) {
+  int tid = threadIdx.x, offset = plane * TILE;
+  data[tid] = f[offset + tid];
+  data[tid + TILE / 2] = f[offset + tid + TILE / 2];
+  __syncthreads();
+  for (int len = 2; len <= TILE; len <<= 1) {
+    int j = tid % (len / 2), pos = (tid / (len / 2)) * len + j;
+    U a = data[pos];
+    U b = W(data[pos + len / 2]) *
+          w[offset + (inverse ? TILE / 2 : 0) + j * (TILE / len)] % p;
+    U sum = a + b;
+    data[pos] = sum >= p ? sum - p : sum;
+    data[pos + len / 2] = a >= b ? a - b : a + p - b;
+    __syncthreads();
+  }
+  f[offset + tid] = data[tid];
+  f[offset + tid + TILE / 2] = data[tid + TILE / 2];
+}
+template <int TILE>
+__global__ void small_fused_stages(U *f, const U *w, bool inverse) {
+  __shared__ U data[TILE];
+  if (blockIdx.y == 0)
+    small_local_stages<P0, TILE>(f, w, data, inverse, 0);
+  else
+    small_local_stages<P1, TILE>(f, w, data, inverse, 1);
+}
 __global__ void point(U *a, const U *b, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -182,6 +212,35 @@ __global__ void subprep(const U *r, const U *n, const U *sub, U *v, U *f,
     f[i] = (x >= 65536 ? 1 : 0) | (x == 65535 ? 2 : 0);
   }
 }
+// Parallel carry preparation; each arithmetic phase is separated by a scan.
+__global__ void lucas_diff_prep(const U *a, const U *b, U *v, U *f, int l) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < l) {
+    U x = a[i] + 65535 - b[i];
+    v[i] = x;
+    f[i] = (x >= 65536 ? 1 : 0) | (x == 65535 ? 2 : 0);
+  }
+}
+__global__ void lucas_borrow(const U *scan, U *borrow, int l) {
+  if (!blockIdx.x && !threadIdx.x)
+    *borrow = ((scan[l-1] & 1) | ((scan[l-1] >> 1) & 1)) ? 0 : 1;
+}
+__global__ void lucas_correction_prep(const U *x, const U *modulus,
+                                     const U *flag, U *v, U *f, int l) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i <= l) {
+    U val = i < l ? x[i] + (*flag ? modulus[i] : 0) : 0;
+    v[i] = val;
+    f[i] = (val >= 65536 ? 1 : 0) | (val == 65535 ? 2 : 0);
+  }
+}
+__global__ void lucas_odd_flag(const U *x, U *flag) {
+  if (!blockIdx.x && !threadIdx.x) *flag = x[0] & 1;
+}
+__global__ void lucas_shift(const U *x, U *out, int l) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < l) out[i] = (x[i] >> 1) | ((x[i+1] & 1) << 15);
+}
 __global__ void subfinish(const U *v, const U *f, const U *sub, U *out, int l) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < l) {
@@ -208,13 +267,18 @@ struct CudaMod::Impl {
   U *w = nullptr, *fa = nullptr, *fb = nullptr, *fn = nullptr, *fi = nullptr,
     *dn = nullptr, *di = nullptr, *t = nullptr, *m = nullptr, *mn = nullptr,
     *r = nullptr, *a = nullptr, *b = nullptr, *u = nullptr, *v = nullptr,
-    *f = nullptr, *scan = nullptr, *sub = nullptr;
+    *f = nullptr, *scan = nullptr, *sub = nullptr,
+    *lu = nullptr, *lv = nullptr, *lq = nullptr, *tu = nullptr,
+    *tv = nullptr, *tq = nullptr, *bu = nullptr, *bv = nullptr,
+    *bq = nullptr, *dbu = nullptr, *lz0 = nullptr, *lz1 = nullptr,
+    *lucasTail = nullptr, *lucasOne = nullptr;
   W *c = nullptr;
   void *scratch = nullptr;
   size_t scratchSize = 0;
   std::vector<void *> allocations;
   U *r2 = nullptr;
   cudaGraphExec_t squareGraph = nullptr, mulGraph = nullptr;
+  cudaGraphExec_t lucasGraphs[4] = {nullptr, nullptr, nullptr, nullptr};
   template <class T> void alloc(T *&x, size_t count) {
     ck(cudaMalloc((void **)&x, count * sizeof(T)));
     allocations.push_back(x);
@@ -224,6 +288,21 @@ struct CudaMod::Impl {
     stages(out, false);
   }
   void stages(U *x, bool inverse) {
+    if (n < 1024) {
+      switch (n) {
+      case 2: small_fused_stages<2><<<dim3(1, 2), 1>>>(x, w, inverse); break;
+      case 4: small_fused_stages<4><<<dim3(1, 2), 2>>>(x, w, inverse); break;
+      case 8: small_fused_stages<8><<<dim3(1, 2), 4>>>(x, w, inverse); break;
+      case 16: small_fused_stages<16><<<dim3(1, 2), 8>>>(x, w, inverse); break;
+      case 32: small_fused_stages<32><<<dim3(1, 2), 16>>>(x, w, inverse); break;
+      case 64: small_fused_stages<64><<<dim3(1, 2), 32>>>(x, w, inverse); break;
+      case 128: small_fused_stages<128><<<dim3(1, 2), 64>>>(x, w, inverse); break;
+      case 256: small_fused_stages<256><<<dim3(1, 2), 128>>>(x, w, inverse); break;
+      case 512: small_fused_stages<512><<<dim3(1, 2), 256>>>(x, w, inverse); break;
+      default: throw std::runtime_error("unexpected small NTT length");
+      }
+      return;
+    }
     int first = 2;
     if (n >= 1024) {
       fused_stages_1024<<<dim3(n / 1024, 2), 512>>>(x, w, n, inverse);
@@ -329,7 +408,11 @@ struct CudaMod::Impl {
       alloc(f, n + 2);
       alloc(scan, n + 2);
       alloc(sub, 1);
-      alloc(c, n);
+      alloc(lu, l); alloc(lv, l); alloc(lq, l);
+       alloc(tu, l); alloc(tv, l); alloc(tq, l);
+       alloc(bu, l); alloc(bv, l); alloc(bq, l); alloc(dbu, l);
+       alloc(lz0, l); alloc(lz1, l); alloc(lucasTail, l + 1); alloc(lucasOne, l);
+       alloc(c, n);
       ck(cub::DeviceScan::InclusiveScan(nullptr, scratchSize, f, scan,
                                         Compose{}, n + 2));
       ck(cudaMalloc(&scratch, scratchSize));
@@ -341,6 +424,7 @@ struct CudaMod::Impl {
       forward(di, fi);
       Z rmod = R % N;
       put(r2, (rmod * rmod) % N);
+       put(lucasOne, rmod);
       ck(cudaDeviceSynchronize());
       cudaGraph_t graph = nullptr;
       ck(cudaStreamBeginCapture(0, cudaStreamCaptureModeGlobal));
@@ -354,12 +438,99 @@ struct CudaMod::Impl {
       ck(cudaStreamEndCapture(0, &graph));
       ck(cudaGraphInstantiate(&mulGraph, graph, 0));
       ck(cudaGraphDestroy(graph));
+      for (int bit = 0; bit < 4; ++bit) {
+        graph = nullptr;
+        ck(cudaStreamBeginCapture(0, cudaStreamCaptureModeGlobal));
+        lucas_bit((bit & 1) != 0, bit >= 2);
+        ck(cudaStreamEndCapture(0, &graph));
+        ck(cudaGraphInstantiate(&lucasGraphs[bit], graph, 0));
+        ck(cudaGraphDestroy(graph));
+      }
     } catch (...) {
       release();
       throw;
     }
   }
+  void lucas_subtract(const U *x, const U *y, U *out) {
+    lucas_diff_prep<<<(l + 255) / 256, 256>>>(x, y, v, f, l);
+    prefix(l);
+    lucas_borrow<<<1, 1>>>(scan, sub, l);
+    finish<<<(l + 255) / 256, 256>>>(v, scan, r, l, 0, 1);
+    lucas_correction_prep<<<(l + 1 + 255) / 256, 256>>>(r, dn, sub, v, f, l);
+    prefix(l);
+    finish<<<(l + 255) / 256, 256>>>(v, scan, out, l, 0, 0);
+  }
+  void lucas_half(const U *x, const U *y, U *out) {
+    addprep<<<(l + 1 + 255) / 256, 256>>>(x, y, v, f, l);
+    prefix(l + 1);
+    finish<<<(l + 1 + 255) / 256, 256>>>(v, scan, r, l + 1, 0, 0);
+    compare<<<1, 1>>>(r, dn, sub, l);
+    subprep<<<(l + 255) / 256, 256>>>(r, dn, sub, v, f, l);
+    prefix(l);
+    subfinish<<<(l + 255) / 256, 256>>>(v, scan, sub, out, l);
+    lucas_odd_flag<<<1, 1>>>(out, sub);
+    lucas_correction_prep<<<(l + 1 + 255) / 256, 256>>>(out, dn, sub, v, f, l);
+    prefix(l + 1);
+    finish<<<(l + 1 + 255) / 256, 256>>>(v, scan, lucasTail, l + 1, 0, 0);
+    lucas_shift<<<(l + 255) / 256, 256>>>(lucasTail, out, l);
+  }
+  void lucas_bit(bool one, bool signedQ) {
+      mont(lu, lv, tu);
+      mont(lv, lv, tv, true);
+      if (signedQ)
+         ck(cudaMemcpyAsync(tq, lucasOne, l * sizeof(U), cudaMemcpyDeviceToDevice));
+       else
+         mont(lq, lq, tq, true);
+      lucas_subtract(tv, lq, tv);
+       lucas_subtract(tv, lq, tv);
+      if (one) {
+        mont(tu, bv, lz0);
+        mont(tv, bu, lz1);
+        lucas_half(lz0, lz1, lu);
+        mont(tv, bv, lz0);
+        mont(tu, dbu, lz1);
+        lucas_half(lz0, lz1, lv);
+        if (signedQ)
+           ck(cudaMemcpyAsync(lq, bq, l * sizeof(U), cudaMemcpyDeviceToDevice));
+         else
+           mont(tq, bq, lq);
+      } else {
+        ck(cudaMemcpyAsync(lu, tu, l * sizeof(U), cudaMemcpyDeviceToDevice));
+        ck(cudaMemcpyAsync(lv, tv, l * sizeof(U), cudaMemcpyDeviceToDevice));
+        ck(cudaMemcpyAsync(lq, tq, l * sizeof(U), cudaMemcpyDeviceToDevice));
+      }
+  }
+  Z decode_device(const U *src) {
+    put(b, 1);
+    mont(src, b, a);
+    ck(cudaStreamSynchronize(0));
+    return get(a);
+  }
+  LucasPairResult lucas_pair_power(const Z &baseU, const Z &baseV,
+                                   const Z &baseQ, const Z &index,
+                                   const Z &D, Progress progress) {
+    if (index < 0) throw std::runtime_error("negative Lucas exponent");
+    encode(bu, baseU); encode(bv, baseV); encode(bq, baseQ);
+    Z dbuHost = mod(D * baseU, modulus);
+    encode(dbu, dbuHost);
+    encode(lu, 0); encode(lv, 2); encode(lq, 1);
+    Z canonicalQ = mod(baseQ, modulus);
+    unsigned graphOffset = (canonicalQ == 1 || canonicalQ == modulus - 1) ? 2 : 0;
+    unsigned total = bits(index);
+    for (unsigned done = 0; done < total; ++done) {
+      unsigned bit = total - 1 - done;
+      ck(cudaGraphLaunch(lucasGraphs[graphOffset + (boost::multiprecision::bit_test(index, bit) ? 1 : 0)], 0));
+      if ((done + 1) % 128 == 0 || done + 1 == total) {
+        ck(cudaStreamSynchronize(0));
+        if (progress) progress(done + 1, total);
+      }
+    }
+    ck(cudaStreamSynchronize(0));
+    return {decode_device(lu), decode_device(lv), decode_device(lq)};
+  }
   void release() {
+    for (auto graph : lucasGraphs)
+      if (graph) cudaGraphExecDestroy(graph);
     if (squareGraph)
       cudaGraphExecDestroy(squareGraph);
     if (mulGraph)
@@ -404,6 +575,11 @@ Z CudaMod::power(const Z &a, const Z &e, Progress progress) {
     }
   }
   return p->decode();
+}
+LucasPairResult CudaMod::lucas_pair_power(const Z &baseU, const Z &baseV,
+                                          const Z &baseQ, const Z &index,
+                                          const Z &D, Progress progress) {
+  return p->lucas_pair_power(baseU, baseV, baseQ, index, D, progress);
 }
 Z CudaMod::squares(const Z &a, unsigned count) {
   p->encode(p->a, a);

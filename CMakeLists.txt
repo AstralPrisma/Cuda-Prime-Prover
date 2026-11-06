@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.24)
-project(CudaPrimeProver VERSION 0.1.1 LANGUAGES CXX CUDA)
+project(CudaPrimeProver VERSION 0.1.2 LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 find_package(Boost 1.83 REQUIRED)

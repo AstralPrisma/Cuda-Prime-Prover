@@ -1,6 +1,23 @@
 # Validation / 验证范围
 
-This document summarizes runtime evidence for the 0.1.1 implementation and distinguishes it from build-only architecture coverage. It does not claim exhaustive testing or equivalence to PFGW's complete feature set.
+This document distinguishes 0.1.2 validation, historical 0.1.1 evidence, and build-only architecture coverage. It does not claim exhaustive testing or equivalence to PFGW's complete feature set.
+
+## Version 0.1.2
+
+- Independent Lucas API comparison: 2417 complete U/V/Q checks against a separate linear recurrence, including composite moduli, negative/nonunit Q, arbitrary Pair(k), exponent 0/1/odd/even/sparse cases, limb/NTT boundaries, and a 357779-bit modulus.
+- Eight Morrison integration cases: four user expressions, two small primes and two composites, with CPU full-pair comparison and independent GMP verification of the exported proof conditions.
+- Native arithmetic self-test: 183 checks. N−1/helper proof-flow regression: 20 cases.
+- Complete `26951!/24341-1`: PRIME, 357779 bits, P=177,Q=-1,D=31333, one parameter round, 571.159 s in development validation. PFGW independently completed an N+1/BLS proof in 493.2794+0.0132 s.
+- Small-NTT fusion: 183 self-tests, 2417 Lucas comparisons and a complete `357!/29-1 --verify` check passed with the fused experimental binary.
+- Six small N−1 user fixtures all returned PRIME and their exported witnesses passed independent GMP checks. See [the measured investigation](pocklington-small.md).
+
+The 0.1.2 physical GPU is RTX 4060 Laptop (sm_89). Windows and Linux/WSL runs use the same GPU, not two architectures. New sm_86/sm_100/sm_120 binaries are cross-compiled and architecture inspected; there is no new 0.1.2 physical test on those generations.
+
+The exact Windows sm_89 release executable passed 183 native self-test checks, eight Morrison/GMP integration cases and 20 Pocklington/helper proof cases. The exact Linux sm_89 release executable passed 183 native self-tests and five complete CPU-verified proofs (four Morrison fixtures and one Pocklington fixture). All eight release binaries passed version/help/eval/plan startup checks, embedded-cubin target inspection and maintainer-path scans.
+
+Builds use CUDA 13.3 V13.3.33, Boost 1.83 and CCCL 3.3.3. Windows uses MSVC 14.51 and imports only KERNEL32.dll (CUDA driver loading remains required). Linux uses Ubuntu 22.04.5/GCC 11.4; maximum imported symbol versions are GLIBC 2.34 and GLIBCXX 3.4.29. Binary hashes and runtime coverage are recorded in `manifest.json`.
+
+A separate full-size GMP U_(N+1) calculation did not produce a final result and is not counted as passed. Independent PFGW proof and the completed arithmetic/evidence differential tests are recorded separately.
 
 ## Result semantics
 
@@ -11,7 +28,7 @@ This document summarizes runtime evidence for the 0.1.1 implementation and disti
 
 `--output-cert` saves complete JSON result evidence. No standalone certificate verifier or common external certificate format is implemented. The JSON status, helper policy, and original expression must be kept with the result.
 
-## Arithmetic and functional checks
+## Historical 0.1.1 arithmetic and functional checks
 
 | Check set | Recorded coverage |
 | --- | --- |
@@ -49,7 +66,7 @@ These factor identities are checked against the actual integer. Trusting a helpe
 
 The later maintainer-supplied P19 record reports a completed RTX 5090 run in **831.570 seconds**, with status `PRIME_ASSUMING_HELPERS`. Its 4060 counterpart of approximately **2700 seconds** is an unfinished-run extrapolation. The earlier automated large-modulus checks and the later complete timing record are separate evidence. See [performance](performance.md) for the full table and CPU-environment clarification.
 
-## Hardware and artifact coverage
+## Historical hardware coverage (0.1.1 source and earlier development artifacts)
 
 | CUDA target | Physical runtime evidence for this implementation |
 | --- | --- |
@@ -79,7 +96,7 @@ Create the output directory first where required by a test script. The Python su
 
 ## Current limits
 
-Exact integer NTT/CRT avoids floating-point FFT roundoff thresholds within the accepted coefficient range. It does not by itself detect every possible hardware fault or implementation defect. There is no Gerbicz check, checkpoint/resume, full BLS cube-root/combined proof, APRCL, ECPP, or dedicated LLR implementation in this release. The generic Lucas path still has host/device transfers and is less optimized than the resident modular-power path.
+Exact integer NTT/CRT avoids floating-point FFT roundoff thresholds within the accepted coefficient range. It does not by itself detect every possible hardware fault or implementation defect. There is no Gerbicz check, checkpoint/resume, full BLS cube-root/combined proof, APRCL, ECPP, or dedicated LLR implementation in this release. The 0.1.2 Lucas path now keeps U/V/Q on the GPU with CUDA Graphs; input/output transfers occur at complete pair-operation boundaries.
 
 The default and maximum integer limit is 4,194,304 bits, including intermediate expression values. Bounded factor discovery and bounded witness searches can return `UNPROVEN` even for a prime. Do not reinterpret `PRP`, conditional proof, or an exhausted proof search as an unconditional prime result.
 

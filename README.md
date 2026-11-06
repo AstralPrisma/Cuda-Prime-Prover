@@ -6,7 +6,9 @@ CudaPrimeProver evaluates nested, arbitrary-precision integer expressions, inspe
 
 The intended performance advantage is on **large candidates**. A maintainer-reported RGFP-P19 run completed on an RTX 5090 in **831.570 seconds**, compared with **5462.85 seconds** for PFGW on an i9-14900HX. The CUDA result was `PRIME_ASSUMING_HELPERS`. Smaller candidates in the comparison remain faster with the optimized general-purpose PFGW implementation. See [performance and measurement details](docs/performance.md), including the unfinished 4060 estimate.
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.1.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+Version **0.1.2** fixes and accelerates Morrison N+1 proofs with resident Lucas CUDA Graphs, a shared index tree, improved witness selection, and small-NTT fusion. The 357,779-bit `26951!/24341-1` completed with `PRIME` in **571.159 s**, in one parameter round; independent PFGW N+1 verification completed in **493.293 s**. See [release notes](docs/release-v0.1.2.md) and the [small-candidate investigation](docs/pocklington-small.md). The square-root proof criteria and conditional-helper meanings are unchanged.
+
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.2.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 
@@ -158,9 +160,9 @@ Exit codes: `0` completed/passed operation, `1` composite or not prime, `2` erro
 
 ## Arithmetic, verification, and builds
 
-The CUDA backend uses 16-bit digits, two integer NTT primes, exact CRT reconstruction, parallel carry handling, and Montgomery reduction. It checks the supported coefficient bound against the CRT range. Fixed-modulus transforms are cached; modular exponentiation keeps residues on the device and uses CUDA Graphs. Version 0.1.1 fuses the first ten NTT stages within 1024-point blocks.
+The CUDA backend uses 16-bit digits, two integer NTT primes, exact CRT reconstruction, parallel carry handling, and Montgomery reduction. It checks the supported coefficient bound against the CRT range. Fixed-modulus transforms are cached; modular exponentiation and Lucas-pair operations keep residues on the device and use CUDA Graphs. Small NTTs below 1024 points are fully fused; larger transforms fuse the first ten stages within 1024-point blocks.
 
-`--verify` adds Boost CPU comparisons and can be expensive. `--backend cpu` is a reference backend, not a substitute for an optimized PFGW/GWNUM implementation. There is currently no checkpoint/resume or Gerbicz error check. See [validation scope](docs/validation.md).
+`--verify` compares full modular powers and all three Lucas U/V/Q components with the Boost CPU reference and can be expensive. `--backend cpu` is a reference backend, not a substitute for an optimized PFGW/GWNUM implementation. There is currently no checkpoint/resume or Gerbicz error check. See [validation scope](docs/validation.md).
 
 Build prerequisites: a suitable NVIDIA CUDA Toolkit, a supported x64 host compiler, and Boost headers version 1.83 or newer.
 
