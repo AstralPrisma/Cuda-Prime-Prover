@@ -8,7 +8,7 @@ The intended performance advantage is on **large candidates**. Version 0.1.3 red
 
 Version **0.1.3** rewrites the CUDA backend around a 2.5-convolution half-length redundant Montgomery REDC and a hybrid `{1, 3, 5, 6} × 2^s` two-prime NTT, accelerates setup and small-base powers on the GPU, adds a sliding-window exponentiation path and a Montgomery-ladder Morrison with a Q=+1 preference, and removes the CPU O(n²) parsing and hex-formatting paths. See [release notes](docs/release-v0.1.3.md). The square-root proof criteria and conditional-helper meanings are unchanged.
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.3.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.3.1.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 
@@ -36,7 +36,7 @@ The P19 result is conditional on the trusted P18 helper (`PRIME_ASSUMING_HELPERS
 
 Source belongs in Git; native Windows and Linux executables are distributed through [GitHub Releases](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest). Choose the `sm_86`, `sm_89`, `sm_100`, or `sm_120` build matching your GPU. The physical GPU validation coverage is listed in [validation](docs/validation.md).
 
-The 0.1.3 Linux binaries were built on Ubuntu 24.04 and require GLIBC 2.38 and GLIBCXX 3.4.32. The 0.1.2 Linux packages (GLIBC 2.34) remain available for Ubuntu 22.04 hosts.
+The 0.1.3.1 Linux binaries are built on Ubuntu 22.04.5 with CUDA 12.8 and require only GLIBC 2.34; the CUDA runtime, libstdc++ and libgcc are static. Windows builds use CUDA 13.3.
 
 The examples below assume the chosen executable is in the current directory. Replace `sm_89` with your target. Long inputs are best supplied through `--file`.
 
