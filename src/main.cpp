@@ -20,9 +20,30 @@ static double seconds(Clock::time_point t) {
   return std::chrono::duration<double>(Clock::now() - t).count();
 }
 static std::string hex(const Z &n) {
-  std::ostringstream s;
-  s << std::hex << n;
-  return s.str();
+  if (n == 0)
+    return "0";
+  std::vector<uint8_t> bytes;
+  export_bits(n < 0 ? Z(-n) : n, std::back_inserter(bytes), 8, true);
+  static constexpr char lut[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(bytes.size() * 2 + (n < 0 ? 1 : 0));
+  if (n < 0)
+    out.push_back('-');
+  bool started = false;
+  for (uint8_t b : bytes) {
+    if (!started) {
+      if (b == 0)
+        continue;
+      if (b >> 4)
+        out.push_back(lut[b >> 4]);
+      out.push_back(lut[b & 0xFu]);
+      started = true;
+    } else {
+      out.push_back(lut[b >> 4]);
+      out.push_back(lut[b & 0xFu]);
+    }
+  }
+  return started ? out : "0";
 }
 static std::string json(const std::string &s) {
   std::string r = "\"";
@@ -319,7 +340,7 @@ static Result pocklington(Engine &e, const cp::Side &s) {
       size_t m = (l + h) / 2;
       build(2 * i, l, m);
       build(2 * i + 1, m, h);
-      products[i] = products[2 * i] * products[2 * i + 1];
+      products[i] = cp::fast_mul(products[2 * i], products[2 * i + 1]);
     };
     build(1, 0, pending.size());
     Z nm1 = e.n - 1;
@@ -428,9 +449,14 @@ static Result morrison(Engine &e, const cp::Side &s) {
       P = attempt + 1;
       Q = -1;
       D = Z(P) * P + 4;
+    } else if (!needs2 && attempt < 1000) {
+      P = attempt + 3;
+      Q = 1;
+      D = Z(P) * P - 4;
     } else {
+      int k = (!needs2) ? (attempt - 1000) : attempt;
       P = 1;
-      int d = (5 + 2 * attempt) * (attempt % 2 ? -1 : 1);
+      int d = (5 + 2 * k) * (k % 2 ? -1 : 1);
       Q = (1 - d) / 4;
       D = d;
     }
@@ -466,7 +492,7 @@ static Result morrison(Engine &e, const cp::Side &s) {
           size_t m = (l + h) / 2;
           build(2 * i, l, m);
           build(2 * i + 1, m, h);
-          products[i] = products[2 * i] * products[2 * i + 1];
+          products[i] = cp::fast_mul(products[2 * i], products[2 * i + 1]);
         };
     build(1, 0, pending.size());
     Z np1 = e.n + 1;
@@ -922,7 +948,7 @@ static int run(const std::string &s, Options o) {
     record << json(r.evidence[i]);
   }
   record << "],\"expression\":" << json(s)
-         << ",\"version\":\"0.1.2\",\"completed_unix_seconds\":"
+         << ",\"version\":\"0.1.3\",\"completed_unix_seconds\":"
          << std::time(nullptr) << '}';
   const std::string full = record.str();
   if (!o.output)
@@ -1050,11 +1076,11 @@ int main(int argc, char **argv) {
         if (o.bases.empty())
           throw std::runtime_error("empty bases");
       } else if (a == "--version") {
-        std::cout << "CudaPrimeProver 0.1.2 (experimental exact NTT)\n";
+        std::cout << "CudaPrimeProver 0.1.3 (experimental exact NTT)\n";
         return 0;
       } else if (a == "--help" || a == "-h") {
         std::cout
-            << "CudaPrimeProver 0.1.2\n--expr EXPR | --file FILE | --batch "
+            << "CudaPrimeProver 0.1.3\n--expr EXPR | --file FILE | --batch "
                "FILE\n--backend cuda|cpu --device N --algorithm "
                "auto|mr|fermat|prove|proth|pocklington|morrison\n--plan "
                "--factor EXPR (repeatable)\n--factors FILE (+/- EXPR per line) "

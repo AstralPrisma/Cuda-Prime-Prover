@@ -1,6 +1,15 @@
 # Validation / 验证范围
 
-This document distinguishes 0.1.2 validation, historical 0.1.1 evidence, and build-only architecture coverage. It does not claim exhaustive testing or equivalence to PFGW's complete feature set.
+This document distinguishes 0.1.3, 0.1.2 validation, historical 0.1.1 evidence, and build-only architecture coverage. It does not claim exhaustive testing or equivalence to PFGW's complete feature set.
+
+## Version 0.1.3
+
+- Native arithmetic self-test: 183/183 on Windows (RTX 4060 Laptop, sm_89) and WSL2 Linux; the rebuilt binary reports `CudaPrimeProver 0.1.3`.
+- `tests/validate.py`: 181/181 independent GMP/SymPy checks against gmpy2 2.3.0 and sympy 1.14.0.
+- `tests/test_morrison.py`: 8/8, including independent `gmpy2.lucasu_mod` evidence; `tests/test_proof_chains.py`: 20/20.
+- Release benchmarks report SHA-256-identical residues for the 65,536-bit, 262,144-bit, RGFP-P19 and large-GFN workloads versus 0.1.2 on both Windows and WSL2 Linux.
+- Physical GPU coverage: RTX 4060 Laptop (sm_89) only.  `sm_86`/`sm_100`/`sm_120` binaries are cross-compiled, cubin-inspected and startup-checked; they were not executed on those GPU generations.
+- Build: CUDA 13.3 V13.3.33, Boost 1.86 (Windows build), MSVC 19.51; Linux on Ubuntu 24.04 / GCC 13.3, requiring GLIBC 2.38 and GLIBCXX 3.4.32.  The 0.1.2 Linux packages (GLIBC 2.34) remain the Ubuntu 22.04 option.
 
 ## Version 0.1.2
 

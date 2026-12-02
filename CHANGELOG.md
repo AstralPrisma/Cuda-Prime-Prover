@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.3 — 2026-12-02
+
+- Replace the general modular-multiplication backend with a 2.5-convolution
+  half-length redundant Montgomery REDC over a hybrid `{1, 3, 5, 6} × 2^s`
+  two-prime NTT.  The reduction keeps `0 ≤ X < 2N`, removes CUB scans and the
+  single-thread compare/subtract, and reconstructs the quotient with a
+  half-length cyclic convolution modulo `R−1`.
+- Move setup to the GPU: only a 16-limb seed for `N'` is computed on the CPU;
+  Newton doubling produces the remaining limbs, and `R² mod N` comes from about
+  22 squarings in Montgomery form.  Setup at 2.02M bits falls from 18.59 s to
+  0.182 s and at 3.32M bits from 50.17 s to 0.556 s.
+- Fold small bases into the first convolution (`1.00 mont/bit`), use a
+  4/5/6-bit sliding window with cached odd powers for large bases, and replace
+  the Morrison N+1 loop with a Montgomery ladder (2 `mont()`/bit for `Q = ±1`).
+  `main.cpp` prefers `Q = +1` parameter sets for `N ≡ 1 (mod 4)` when the factor
+  `q = 2` is not required.
+- Remove the CPU O(n²) paths: `expression.hpp` gains a pure-C++ two-prime NTT
+  `fast_mul()` for products above 4096 bits and delegates `gcd()` to Boost;
+  `hex()` uses `export_bits` and a lookup table.  Parsing `large-gfn.txt` drops
+  from about 20 s to 0.16 s, and formatting a 3.32M-bit residue from 65.6 s to
+  0.002 s.
+- Split the Conv-3 wrap carry repair into a parallel block-cin kernel and a
+  parallel patch kernel, removing the 1024-iteration single-thread loop.
+- Measured on RTX 4060 Laptop: `2385^2386*2386^2387+1` 7.80 s → 1.56–1.69 s;
+  `8670^8671*8671^8672+1` 61.63 s → 8.50–9.09 s; Morrison `2^4253-1`
+  1.18 s → 0.275 s; P19 square 7.714 ms → 0.107 ms; large-GFN square
+  18.307 ms → 0.179 ms.
+- Validation: `--self-test` 183/183 on Windows and WSL2 Linux;
+  `tests/validate.py` 181/181 against gmpy2 2.3.0; `test_morrison.py` 8/8;
+  `test_proof_chains.py` 20/20; benchmark residues identical to 0.1.2.
+- No new external dependency; the build still needs CUDA, a C++17 host
+  compiler and Boost 1.83 or newer headers.
+- The Linux packages are built on Ubuntu 24.04 / GCC 13.3 and require GLIBC 2.38
+  and GLIBCXX 3.4.32; the 0.1.2 Linux packages (GLIBC 2.34) remain the option
+  for Ubuntu 22.04 hosts.
+
 ## 0.1.2 — 2026-11-07
 
 - Resident Lucas-pair CUDA Graphs with parallel modular half/subtraction and

@@ -4,6 +4,36 @@ Cuda Prime Prover targets large candidates whose repeated modular arithmetic can
 
 Cuda Prime Prover 面向能够摊薄 GPU 调度与初始化成本的大候选。下表的 RGFP-P19 展示了这一使用场景；较小候选在本次对照中仍由 PFGW/GWNUM 更快。不能据此给出适用于所有数型和设备的固定性能分界线。
 
+## 0.1.3 backend
+
+Version 0.1.3 replaces the 16-bit-limb radix-2 pipeline with a hybrid
+`{1, 3, 5, 6} × 2^s` two-prime NTT and a 2.5-convolution half-length redundant
+Montgomery REDC.  Setup runs on the GPU, small-base powers fold the base into
+the first convolution, and Morrison uses a Montgomery ladder.  The CPU parser
+and hex formatter use linear-time conversion.
+
+RTX 4060 Laptop, Windows 11, CUDA 13.3, CPU idle:
+
+| Workload / 工作负载 | bits | 0.1.2 | 0.1.3 | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `2385^2386*2386^2387+1`, complete proof | 53,554 | 7.80 s | 1.56–1.69 s | 4.6–5.0× |
+| `8670^8671*8671^8672+1`, complete proof | 226,880 | 61.63 s | 8.50–9.09 s | 6.8–7.3× |
+| Morrison `2^4253-1`, complete proof | 4,253 | 1.18 s | 0.275 s | 4.3× |
+| `2^65536-159`, square | 65,536 | 0.0917 ms | 0.0353 ms | 2.59× |
+| `2^262144-159`, square | 262,144 | 0.1628 ms | 0.0440 ms | 3.70× |
+| RGFP-P19, setup / square | 2,019,977 | 18.59 s / 7.714 ms | 0.182 s / 0.107 ms | 102× / 72.0× |
+| large-GFN, setup / square | 3,321,925 | 50.17 s / 18.307 ms | 0.556 s / 0.179 ms | 90.2× / 102.2× |
+
+The complete-proof rows are single runs; the 53,554-bit row is a range over
+repeated runs.  P19 and large-GFN complete proofs were not rerun on 0.1.3.
+From the measured 0.107 ms/square, the P19 complete proof is estimated at about
+four minutes on this laptop; that is an extrapolation, not a completed timing.
+The 831.570 s RTX 5090 P19 run in the table below predates 0.1.3.
+
+0.1.3 在 RTX 4060 Laptop 上把 202 万位 P19 模平方从 7.714 ms 降到 0.107 ms，
+227 万位幂乘积完整证明从 61.63 秒降到 8.50–9.09 秒。P19 完整证明约 4 分钟是
+按实测平方速率推算的估计值，未完整跑完；下表 5090 的 831.570 秒早于 0.1.3。
+
 ## Complete tests and an explicitly marked estimate
 
 | Candidate / 候选 | Size / 位数 | RTX 4060 | RTX 5090 | PFGW, i9-14900HX |

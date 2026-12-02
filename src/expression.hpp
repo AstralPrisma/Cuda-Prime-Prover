@@ -47,18 +47,121 @@ inline unsigned bits(const Z &x) {
   return x == 0 ? 0 : boost::multiprecision::msb(x < 0 ? -x : x) + 1;
 }
 inline Z gcd(Z a, Z b) {
-  while (b != 0) {
-    Z t = a % b;
-    a = b;
-    b = t;
-  }
-  return a < 0 ? -a : a;
+  if (a < 0) a = -a;
+  if (b < 0) b = -b;
+  return boost::multiprecision::gcd(a, b);
 }
 inline Z mod(Z a, const Z &n) {
   a %= n;
   if (a < 0)
     a += n;
   return a;
+}
+namespace detail_ntt {
+inline uint32_t pow_mod(uint32_t a, uint64_t e, uint32_t p) {
+  uint64_t r = 1, x = a % p;
+  while (e) {
+    if (e & 1) r = (r * x) % p;
+    x = (x * x) % p;
+    e >>= 1;
+  }
+  return static_cast<uint32_t>(r);
+}
+inline void ntt(std::vector<uint32_t> &a, bool inv, uint32_t p, uint32_t g) {
+  const size_t n = a.size();
+  for (size_t i = 1, j = 0; i < n; ++i) {
+    size_t bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) std::swap(a[i], a[j]);
+  }
+  for (size_t len = 2; len <= n; len <<= 1) {
+    uint32_t wlen = pow_mod(g, (p - 1ull) / len, p);
+    if (inv) wlen = pow_mod(wlen, p - 2ull, p);
+    const size_t half = len >> 1;
+    std::vector<uint32_t> ws(half);
+    uint64_t cur = 1;
+    for (size_t j = 0; j < half; ++j) {
+      ws[j] = static_cast<uint32_t>(cur);
+      cur = (cur * wlen) % p;
+    }
+    for (size_t i = 0; i < n; i += len) {
+      for (size_t j = 0; j < half; ++j) {
+        uint32_t u = a[i + j];
+        uint32_t v = static_cast<uint32_t>((static_cast<uint64_t>(a[i + j + half]) * ws[j]) % p);
+        uint32_t s = u + v;
+        if (s >= p) s -= p;
+        uint32_t d = (u >= v) ? (u - v) : (u + p - v);
+        a[i + j] = s;
+        a[i + j + half] = d;
+      }
+    }
+  }
+  if (inv) {
+    const uint32_t inv_n = pow_mod(static_cast<uint32_t>(n), p - 2ull, p);
+    for (uint32_t &x : a) x = static_cast<uint32_t>((static_cast<uint64_t>(x) * inv_n) % p);
+  }
+}
+} // namespace detail_ntt
+
+inline Z fast_mul(const Z &a, const Z &b) {
+  if (a == 0 || b == 0) return 0;
+  const unsigned ba = bits(a), bb = bits(b);
+  if (ba < 4096 || bb < 4096) return a * b;
+  const bool neg = (a < 0) ^ (b < 0);
+  const bool sq = (&a == &b);
+  std::vector<uint16_t> la, lb;
+  export_bits(a < 0 ? Z(-a) : a, std::back_inserter(la), 16, false);
+  if (!sq) export_bits(b < 0 ? Z(-b) : b, std::back_inserter(lb), 16, false);
+  const size_t na = la.size(), nb = sq ? na : lb.size();
+  if (std::min(na, nb) > 190000) return a * b;
+  size_t L = 1;
+  while (L < na + nb) L <<= 1;
+  if (L > (1u << 22)) return a * b;
+  static constexpr uint32_t P0 = 880803841u, G0 = 26u;
+  static constexpr uint32_t P1 = 943718401u, G1 = 7u;
+  std::vector<uint32_t> a0(L, 0), a1(L, 0);
+  for (size_t i = 0; i < na; ++i) a0[i] = a1[i] = la[i];
+  detail_ntt::ntt(a0, false, P0, G0);
+  detail_ntt::ntt(a1, false, P1, G1);
+  if (sq) {
+    for (size_t i = 0; i < L; ++i) {
+      a0[i] = static_cast<uint32_t>((static_cast<uint64_t>(a0[i]) * a0[i]) % P0);
+      a1[i] = static_cast<uint32_t>((static_cast<uint64_t>(a1[i]) * a1[i]) % P1);
+    }
+  } else {
+    std::vector<uint32_t> b0(L, 0), b1(L, 0);
+    for (size_t i = 0; i < nb; ++i) b0[i] = b1[i] = lb[i];
+    detail_ntt::ntt(b0, false, P0, G0);
+    detail_ntt::ntt(b1, false, P1, G1);
+    for (size_t i = 0; i < L; ++i) {
+      a0[i] = static_cast<uint32_t>((static_cast<uint64_t>(a0[i]) * b0[i]) % P0);
+      a1[i] = static_cast<uint32_t>((static_cast<uint64_t>(a1[i]) * b1[i]) % P1);
+    }
+  }
+  detail_ntt::ntt(a0, true, P0, G0);
+  detail_ntt::ntt(a1, true, P1, G1);
+  const size_t out_n = na + nb;
+  std::vector<uint16_t> out(out_n + 4, 0);
+  uint64_t carry = 0;
+  for (size_t i = 0; i < out_n; ++i) {
+    const uint32_t x0 = a0[i], x1 = a1[i];
+    const uint32_t diff = (x1 >= x0) ? (x1 - x0) : (x1 + P1 - x0);
+    const uint32_t t = static_cast<uint32_t>((static_cast<uint64_t>(diff) * 15ull) % P1);
+    const uint64_t c = static_cast<uint64_t>(x0) + static_cast<uint64_t>(P0) * t;
+    const uint64_t lo = (c & 0xFFFFull) + (carry & 0xFFFFull);
+    out[i] = static_cast<uint16_t>(lo & 0xFFFFull);
+    carry = (c >> 16) + (carry >> 16) + (lo >> 16);
+  }
+  size_t pos = out_n;
+  while (carry != 0) {
+    out[pos++] = static_cast<uint16_t>(carry & 0xFFFFull);
+    carry >>= 16;
+  }
+  while (pos > 1 && out[pos - 1] == 0) --pos;
+  Z r = 0;
+  import_bits(r, out.begin(), out.begin() + static_cast<std::ptrdiff_t>(pos), 16, false);
+  return neg ? -r : r;
 }
 struct Node {
   Z v;
@@ -106,7 +209,7 @@ class Parser {
   Z mul(const Z &a, const Z &b) {
     if (a != 0 && b != 0 && uint64_t(bits(a)) + bits(b) > uint64_t(limit) + 1)
       fail("product exceeds --max-bits");
-    Z r = a * b;
+    Z r = fast_mul(a, b);
     if (bits(r) > limit)
       fail("product exceeds --max-bits");
     return r;
