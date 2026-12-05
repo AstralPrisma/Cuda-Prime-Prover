@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.4 — 2026-12-05
+
+- Fix the Morrison N+1 branch stall on `26951!/24341-1`. The old path performed
+  an O(B²) CPU modular inverse and reallocated 15 CUDA buffers plus four CUDA
+  graphs on every branch call; after the Morrison root the 35.8M-bit base made
+  each of 552 calls take about 6.6 s.
+- Keep the Lucas working buffers resident in `CudaMod::Impl` and reuse them.
+- Add a pure-GPU `(U,V,Q)` double-add Lucas chain with half-scaled NTT inputs,
+  removing `mod_inverse_host` and the `gcd(D·baseU, N)=1` requirement. Keep the
+  2-mont/bit Montgomery ladder for the Morrison root when the base is small.
+- Add a small-exponent fast path that reuses the captured graph, also speeding
+  up Pocklington leaf powers.
+- Replace the O(k) CPU big-integer GCDs in `morrison()` and `pocklington()`
+  with a GPU product-tree coprime check (`batch_check_coprime`); one GCD on a
+  prime, exact bisection for `g == N`, immediate composite for `1 < g < N`.
+- Measured on RTX 4060 Laptop: `26951!/24341-1` (357,779 bits) `PRIME` in
+  65.432 s; 552 branch calls 14.6 s; 277 leaf GCDs 1.4 s.
+- Validation: `--self-test` PASS with 183 checks on Windows and WSL2 Linux;
+  `--verify` matches the independent CPU implementation on `116!+1`,
+  `30!-1`, `40!-1` and `103!/37-1` with zero divergence.
+- Linux packages use Ubuntu 22.04.5 / CUDA 12.8.93, GLIBC 2.34 and static
+  CUDA/libstdc++/libgcc; Windows packages use CUDA 13.3.
 ## 0.1.3 — 2026-12-02
 
 - Replace the general modular-multiplication backend with a 2.5-convolution

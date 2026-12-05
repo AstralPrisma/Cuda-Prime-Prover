@@ -264,6 +264,44 @@ static Z lucasU(Engine &e, const Z &index, int P, int Q) {
 }
 static LucasPair lucas_index_one(int P, int Q) { return LucasPair{1, P, Q}; }
 
+// Exact batch coprimality check using GPU modular product + binary-split fallback.
+// Mathematically identical to testing gcd(vals[j], N) for every j, but takes 1 GCD instead of k!
+static bool batch_check_coprime(Engine &e, const std::vector<Z> &vals,
+                                std::vector<bool> &is_unit, Z &nontrivial_factor) {
+  const size_t k = vals.size();
+  is_unit.assign(k, false);
+  std::vector<size_t> nz;
+  nz.reserve(k);
+  for (size_t j = 0; j < k; ++j) {
+    if (vals[j] != 0)
+      nz.push_back(j);
+  }
+  if (nz.empty())
+    return true;
+  std::function<bool(size_t, size_t)> solve = [&](size_t l, size_t h) -> bool {
+    Z prod = vals[nz[l]];
+    for (size_t i = l + 1; i < h; ++i)
+      prod = e.multiply(prod, vals[nz[i]]);
+    Z g = cp::gcd(prod, e.n);
+    if (g == 1) {
+      for (size_t i = l; i < h; ++i)
+        is_unit[nz[i]] = true;
+      return true;
+    }
+    if (g > 1 && g < e.n) {
+      nontrivial_factor = g;
+      return false;
+    }
+    if (h - l == 1) {
+      // vals[nz[l]] == 0 mod N (degenerate residue, not coprime)
+      return true;
+    }
+    size_t mid = l + (h - l) / 2;
+    return solve(l, mid) && solve(mid, h);
+  };
+  return solve(0, nz.size());
+}
+
 static Result pocklington(Engine &e, const cp::Side &s) {
   Result r{"UNPROVEN", "Pocklington N-1 (shared exponent tree)", {}};
   if (s.F * s.F <= e.n) {
@@ -371,15 +409,19 @@ static Result pocklington(Engine &e, const cp::Side &s) {
       r.evidence.push_back("Fermat witness=" + std::to_string(base));
       return r;
     }
+    std::vector<Z> diffs(pending.size());
+    for (size_t j = 0; j < pending.size(); ++j)
+      diffs[j] = leaves[j] == 0 ? (e.n - 1) : (leaves[j] - 1);
+    std::vector<bool> ok_unit;
+    Z bad_factor = 0;
+    if (!batch_check_coprime(e, diffs, ok_unit, bad_factor)) {
+      r.status = "COMPOSITE";
+      r.evidence.push_back("nontrivial gcd");
+      return r;
+    }
     std::vector<cp::Factor> retry;
     for (size_t j = 0; j < pending.size(); ++j) {
-      Z g = cp::gcd(leaves[j] - 1, e.n);
-      if (g > 1 && g < e.n) {
-        r.status = "COMPOSITE";
-        r.evidence.push_back("nontrivial gcd");
-        return r;
-      }
-      if (g == e.n) {
+      if (!ok_unit[j]) {
         retry.push_back(pending[j]);
         if (!e.o.quiet)
           std::cerr << "retry q_bits=" << cp::bits(pending[j].q)
@@ -387,12 +429,12 @@ static Result pocklington(Engine &e, const cp::Side &s) {
                        "this factor\n";
         continue;
       }
-      certified *= cp::powz(pending[j].q, pending[j].exponent);
+      certified = cp::fast_mul(certified, cp::powz(pending[j].q, pending[j].exponent));
       conditional |= pending[j].assumed;
       r.evidence.push_back("q=0x" + hex(pending[j].q) +
                            " exponent=" + std::to_string(pending[j].exponent) +
                            " a=" + std::to_string(base));
-      if (certified * certified > e.n) {
+      if (cp::fast_mul(certified, certified) > e.n) {
         r.status = conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
         return r;
       }
@@ -536,22 +578,26 @@ static Result morrison(Engine &e, const cp::Side &s) {
     Z certified = 1;
     bool conditional = false;
     std::vector<cp::Factor> certified_factors;
+    std::vector<Z> leaf_u(pending.size());
+    for (size_t j = 0; j < pending.size(); ++j)
+      leaf_u[j] = leaves[j].u;
+    std::vector<bool> ok_unit;
+    Z bad_factor = 0;
+    if (!batch_check_coprime(e, leaf_u, ok_unit, bad_factor)) {
+      r.status = "COMPOSITE";
+      r.evidence.push_back("nontrivial Lucas gcd");
+      return r;
+    }
     for (size_t j = 0; j < pending.size(); ++j) {
-      g = cp::gcd(leaves[j].u, e.n);
-      if (g > 1 && g < e.n) {
-        r.status = "COMPOSITE";
-        r.evidence.push_back("nontrivial Lucas gcd");
-        return r;
-      }
-      if (g != 1) {
+      if (!ok_unit[j]) {
         if (!e.o.quiet)
           std::cerr << "unused q=0x" << hex(pending[j].q)
                     << ": Lucas residue=0 in current sequence\n";
         continue;
       }
-      certified *= cp::powz(pending[j].q, pending[j].exponent);
+      certified = cp::fast_mul(certified, cp::powz(pending[j].q, pending[j].exponent));
       certified_factors.push_back(pending[j]);
-      if ((certified - 1) * (certified - 1) > e.n)
+      if (cp::fast_mul(certified - 1, certified - 1) > e.n)
         break;
     }
     search_start += Clock::now() - proof_start;
@@ -948,7 +994,7 @@ static int run(const std::string &s, Options o) {
     record << json(r.evidence[i]);
   }
   record << "],\"expression\":" << json(s)
-         << ",\"version\":\"0.1.3\",\"completed_unix_seconds\":"
+         << ",\"version\":\"0.1.4\",\"completed_unix_seconds\":"
          << std::time(nullptr) << '}';
   const std::string full = record.str();
   if (!o.output)
@@ -1076,11 +1122,11 @@ int main(int argc, char **argv) {
         if (o.bases.empty())
           throw std::runtime_error("empty bases");
       } else if (a == "--version") {
-        std::cout << "CudaPrimeProver 0.1.3 (experimental exact NTT)\n";
+        std::cout << "CudaPrimeProver 0.1.4 (Dec 2026, exact NTT)\n";
         return 0;
       } else if (a == "--help" || a == "-h") {
         std::cout
-            << "CudaPrimeProver 0.1.3\n--expr EXPR | --file FILE | --batch "
+            << "CudaPrimeProver 0.1.4 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
                "FILE\n--backend cuda|cpu --device N --algorithm "
                "auto|mr|fermat|prove|proth|pocklington|morrison\n--plan "
                "--factor EXPR (repeatable)\n--factors FILE (+/- EXPR per line) "

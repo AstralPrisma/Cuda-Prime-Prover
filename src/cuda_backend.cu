@@ -1840,6 +1840,33 @@ struct CudaMod::Impl {
     cudaGraph_t g_sq = nullptr, g_mul = nullptr;
     cudaGraphExec_t e_sq = nullptr, e_mul = nullptr;
 
+    // Persistent lazy-allocated Lucas GPU registers (reused across all Morrison tree branches!)
+    bool lucas_ready = false;
+    uint32_t *ld_u = nullptr, *ld_v = nullptr, *ld_qk = nullptr;
+    uint32_t *ld_v0 = nullptr, *ld_v1 = nullptr;
+    uint32_t *ld_p = nullptr, *ld_pneg = nullptr, *ld_t0 = nullptr, *ld_t1 = nullptr;
+    uint32_t *ld_2pos = nullptr, *ld_2neg = nullptr, *ld_pq = nullptr, *ld_2qk = nullptr;
+    uint32_t *ld_hu0_c0 = nullptr, *ld_hu0_c1 = nullptr;
+    uint32_t *ld_hv0_c0 = nullptr, *ld_hv0_c1 = nullptr;
+    uint32_t *ld_hdu0_c0 = nullptr, *ld_hdu0_c1 = nullptr;
+    uint32_t *ld_qb_c0 = nullptr, *ld_qb_c1 = nullptr;
+    void ensure_lucas_scratch() {
+        if (lucas_ready) return;
+        ld_u = dmalloc<uint32_t>(m); ld_v = dmalloc<uint32_t>(m); ld_qk = dmalloc<uint32_t>(m);
+        ld_v0 = dmalloc<uint32_t>(m); ld_v1 = dmalloc<uint32_t>(m);
+        ld_p = dmalloc<uint32_t>(m); ld_pneg = dmalloc<uint32_t>(m);
+        ld_t0 = dmalloc<uint32_t>(m); ld_t1 = dmalloc<uint32_t>(m);
+        ld_2pos = dmalloc<uint32_t>(m); ld_2neg = dmalloc<uint32_t>(m);
+        ld_pq = dmalloc<uint32_t>(m); ld_2qk = dmalloc<uint32_t>(m);
+        ld_hu0_c0 = dmalloc<uint32_t>(len); ld_hu0_c1 = dmalloc<uint32_t>(len);
+        ld_hv0_c0 = dmalloc<uint32_t>(len); ld_hv0_c1 = dmalloc<uint32_t>(len);
+        ld_hdu0_c0 = dmalloc<uint32_t>(len); ld_hdu0_c1 = dmalloc<uint32_t>(len);
+        ld_qb_c0 = dmalloc<uint32_t>(len); ld_qb_c1 = dmalloc<uint32_t>(len);
+        encode(ld_2pos, Z(2) % modulus);
+        encode(ld_2neg, modulus - (Z(2) % modulus));
+        lucas_ready = true;
+    }
+
     template<typename T>
     T* dmalloc(size_t count) {
         T* p = nullptr;
@@ -2232,6 +2259,21 @@ struct CudaMod::Impl {
             return decode(d_a);
         }
 
+        // FAST PATH 1.5: Tiny exponent (< 32 bits) -> direct pre-captured e_sq/e_mul (zero alloc/graph overhead!)
+        if (total < 32) {
+            encode(d_b, a_mod);
+            ck(cudaMemcpyAsync(d_a, d_b, static_cast<size_t>(m) * 4, cudaMemcpyDeviceToDevice, stream), "pow tiny");
+            for (int bit = static_cast<int>(total) - 2; bit >= 0; --bit) {
+                ck(cudaGraphLaunch(e_sq, stream), "tiny sq");
+                if (boost::multiprecision::bit_test(e, static_cast<unsigned>(bit))) {
+                    ck(cudaGraphLaunch(e_mul, stream), "tiny mul");
+                }
+            }
+            ck(cudaStreamSynchronize(stream), "tiny sync");
+            if (progress) progress(total, total);
+            return decode(d_a);
+        }
+
         // FAST PATH 2: Large base -> 4/5-bit sliding window with DIF-cached odd powers!
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "meminfo win");
@@ -2336,6 +2378,140 @@ struct CudaMod::Impl {
         return decode(d_a);
     }
 
+    // Pure-GPU (U,V,Q) double-and-add on persistent registers: ZERO mod_inverse_host, ZERO cudaMalloc!
+    // Uses half-scaled constants hU0 = baseU/2, hV0 = baseV/2, hDU0 = D*baseU/2 mod N so every
+    // Add step is just 4 mont() calls with no division by 2 and works even if gcd(D*baseU, N) > 1.
+    LucasPairResult lucas_pair_uvq_gpu(const Z& baseU, const Z& baseV, const Z& baseQ,
+                                       const Z& index, const Z& D, Progress progress) {
+        ensure_lucas_scratch();
+        const unsigned total = bits(index);
+        const bool q_is_pos1 = (baseQ == 1);
+        const bool q_is_neg1 = (baseQ == modulus - 1);
+        const bool q_is_signed1 = q_is_pos1 || q_is_neg1;
+
+        auto half_host = [&](const Z& x) -> Z {
+            Z y = mod(x, modulus);
+            if ((y & 1) != 0) y += modulus;
+            return Z(y >> 1);
+        };
+
+        // Upload starting state (k = 1 -> U = baseU, V = baseV, Q = baseQ)
+        encode(ld_u, baseU);
+        encode(ld_v, baseV);
+        if (!q_is_signed1) {
+            encode(ld_qk, baseQ);
+            ntt_full.cache<1>(ld_qk, ld_qb_c0, ld_qb_c1, m, stream);
+        }
+
+        // Check if any lower bit of index is 1 (if index is a power of 2, we never need Add!)
+        bool need_add = false;
+        for (int b = static_cast<int>(total) - 2; b >= 0; --b) {
+            if (boost::multiprecision::bit_test(index, static_cast<unsigned>(b))) { need_add = true; break; }
+        }
+        if (need_add) {
+            const Z hU0 = half_host(baseU);
+            const Z hV0 = half_host(baseV);
+            encode(ld_t0, hU0);
+            ntt_full.cache<1>(ld_t0, ld_hu0_c0, ld_hu0_c1, m, stream);
+            encode(ld_t1, hV0);
+            ntt_full.cache<1>(ld_t1, ld_hv0_c0, ld_hv0_c1, m, stream);
+            // Compute hDU0 = D * hU0 mod N on GPU (avoids huge host D*hU0 % N!)
+            encode(ld_p, D);
+            mont(ld_p, nullptr, ld_p, false, 1u, ld_hu0_c0, ld_hu0_c1);
+            ntt_full.cache<1>(ld_p, ld_hdu0_c0, ld_hdu0_c1, m, stream);
+        }
+
+        auto do_double = [&](bool qk_neg) {
+            // Share forward NTT of V between U' = U*V and V' = V^2 - 2*Qk!
+            ntt_full.cache<1>(ld_v, cmul0, cmul1, m, stream);
+            mont(ld_u, nullptr, ld_u, false, 1u, cmul0, cmul1); // U' = U * V
+            mont(ld_v, nullptr, ld_t0, false, 1u, cmul0, cmul1); // t0 = V^2
+            if (q_is_signed1) {
+                sub_mod_2n(ld_t0, qk_neg ? ld_2neg : ld_2pos, ld_v);
+            } else {
+                add_mod_2n(ld_qk, ld_qk, ld_2qk);
+                sub_mod_2n(ld_t0, ld_2qk, ld_v);
+                mont(ld_qk, ld_qk, ld_qk, true); // Q' = Q^2
+            }
+        };
+
+        auto do_add = [&]() {
+            // U'' = U*hV0 + V*hU0, V'' = V*hV0 + U*hDU0
+            mont(ld_u, nullptr, ld_t0, false, 1u, ld_hv0_c0, ld_hv0_c1);
+            mont(ld_v, nullptr, ld_t1, false, 1u, ld_hu0_c0, ld_hu0_c1);
+            add_mod_2n(ld_t0, ld_t1, ld_pq); // ld_pq holds new U''
+            mont(ld_v, nullptr, ld_t0, false, 1u, ld_hv0_c0, ld_hv0_c1);
+            mont(ld_u, nullptr, ld_t1, false, 1u, ld_hdu0_c0, ld_hdu0_c1);
+            add_mod_2n(ld_t0, ld_t1, ld_v);  // V''
+            ck(cudaMemcpyAsync(ld_u, ld_pq, static_cast<size_t>(m) * 4, cudaMemcpyDeviceToDevice, stream), "uvq u");
+            if (!q_is_signed1) {
+                mont(ld_qk, nullptr, ld_qk, false, 1u, ld_qb_c0, ld_qb_c1);
+            }
+        };
+
+        // For longer exponents (>= 256 bits), capture 2-3 tiny graphs to eliminate host launch latency
+        cudaGraph_t ug[4] = {}; cudaGraphExec_t ue[4] = {};
+        auto uclean = [&]() {
+            for (int i = 0; i < 4; ++i) {
+                if (ue[i]) cudaGraphExecDestroy(ue[i]);
+                if (ug[i]) cudaGraphDestroy(ug[i]);
+            }
+        };
+        try {
+            const bool use_graphs = (total >= 256);
+            if (use_graphs) {
+                if (q_is_signed1) {
+                    const int ngraphs = q_is_neg1 ? 4 : 2;
+                    for (int gi = 0; gi < ngraphs; ++gi) {
+                        const bool bit1 = (gi & 1) != 0;
+                        const bool qk_neg = (gi & 2) != 0;
+                        if (bit1 && !need_add) continue;
+                        ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap uvq");
+                        do_double(qk_neg);
+                        if (bit1) do_add();
+                        ck(cudaStreamEndCapture(stream, &ug[gi]), "end uvq");
+                        ck(cudaGraphInstantiate(&ue[gi], ug[gi], nullptr, nullptr, 0), "inst uvq");
+                    }
+                } else {
+                    for (int gi = 0; gi < 2; ++gi) {
+                        if (gi == 1 && !need_add) continue;
+                        ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap uvqg");
+                        do_double(false);
+                        if (gi == 1) do_add();
+                        ck(cudaStreamEndCapture(stream, &ug[gi]), "end uvqg");
+                        ck(cudaGraphInstantiate(&ue[gi], ug[gi], nullptr, nullptr, 0), "inst uvqg");
+                    }
+                }
+            }
+
+            bool k_odd = true; // started at k = 1 (MSB = 1)
+            for (unsigned done = 1; done < total; ++done) {
+                const bool bit1 = boost::multiprecision::bit_test(index, total - 1 - done);
+                const bool qk_neg = q_is_neg1 && k_odd;
+                if (use_graphs) {
+                    const int gi = q_is_signed1 ? ((qk_neg ? 2 : 0) | (bit1 ? 1 : 0)) : (bit1 ? 1 : 0);
+                    ck(cudaGraphLaunch(ue[gi], stream), "launch uvq");
+                } else {
+                    do_double(qk_neg);
+                    if (bit1) do_add();
+                }
+                k_odd = bit1;
+                if ((done + 1) % 256 == 0 || done + 1 == total) {
+                    ck(cudaStreamSynchronize(stream), "uvq sync");
+                    if (progress) progress(done + 1, total);
+                }
+            }
+            if (total == 1 && progress) progress(1, 1);
+            Z U_res = decode(ld_u);
+            Z V_res = decode(ld_v);
+            Z Q_res = q_is_pos1 ? (Z(1) % modulus)
+                    : q_is_neg1 ? (k_odd ? (modulus - 1) : Z(1))
+                    : decode(ld_qk);
+            uclean();
+            return {U_res, V_res, Q_res};
+        } catch (...) { uclean(); throw; }
+    }
+
     // Montgomery Ladder for LucasPairResult (2 mont()/bit for Q=+-1, 3 mont()/bit for small Q)!
     LucasPairResult lucas_pair_power(const Z& baseU_in, const Z& baseV_in, const Z& baseQ_in,
                                      const Z& index, const Z& D_in, Progress progress) {
@@ -2347,39 +2523,24 @@ struct CudaMod::Impl {
         if (index == 0) return {Z(0), Z(2) % modulus, Z(1) % modulus};
         if (index == 1) return {baseU, baseV, baseQ};
 
-        // Check invertibility of D * baseU mod N (required to recover U = (2*V1 - baseV*V0)/(D*baseU))
+        const unsigned total = bits(index);
+        // CRITICAL: Never run O(B^2) host mod_inverse on a huge baseU (e.g. 552 Morrison tree branches!).
+        // Use the 2-mont/bit Montgomery ladder only when baseU==0 or (long exponent AND tiny D*baseU <= 64 bits,
+        // such as Morrison root where baseU==1 and D is a small int -> <0.1 ms inverse).
+        // For all Morrison branches (large baseU) or short exponents, run pure-GPU (U,V,Q) with zero mod_inverse!
+        const bool tiny_du = (baseU != 0 && bits(baseU) <= 32 && bits(D) <= 32);
+        if (baseU != 0 && (!tiny_du || total < 256)) {
+            return lucas_pair_uvq_gpu(baseU, baseV, baseQ, index, D, progress);
+        }
+
+        // Fast O(1)-division host inverse for tiny D * baseU (<= 64 bits)
         bool inv_ok = false;
         Z inv_du = 0;
         if (baseU != 0) {
             inv_du = mod_inverse_host(mod(D * baseU, modulus), modulus, inv_ok);
-        }
-
-        // If baseU != 0 and gcd(D*baseU, N) > 1 (rare composite edge case), do exact (U,V,Q) on GPU via multiply()!
-        if (baseU != 0 && !inv_ok) {
-            auto half = [&](const Z& x) -> Z {
-                Z y = mod(x, modulus);
-                if ((y & 1) != 0) y += modulus;
-                return Z(y >> 1);
-            };
-            Z u = 0, v = Z(2) % modulus, q = 1;
-            const unsigned total = bits(index);
-            for (unsigned done = 0; done < total; ++done) {
-                const unsigned bit = total - 1 - done;
-                Z nu = multiply(u, v);
-                Z nv = mod(multiply(v, v) - 2 * q, modulus);
-                Z nq = multiply(q, q);
-                u = nu; v = nv; q = nq;
-                if (boost::multiprecision::bit_test(index, bit)) {
-                    Z au = half(multiply(u, baseV) + multiply(baseU, v));
-                    Z av = half(multiply(v, baseV) + multiply(D, multiply(u, baseU)));
-                    Z aq = multiply(q, baseQ);
-                    u = au; v = av; q = aq;
-                }
-                if ((done + 1) % 128 == 0 || done + 1 == total) {
-                    if (progress) progress(done + 1, total);
-                }
+            if (!inv_ok) {
+                return lucas_pair_uvq_gpu(baseU, baseV, baseQ, index, D, progress);
             }
-            return {u, v, q};
         }
 
         const bool q_is_pos1 = (baseQ == 1);
@@ -2389,44 +2550,31 @@ struct CudaMod::Impl {
         const bool q_is_small_neg = (!q_is_signed1 && !q_is_small_pos && baseQ > 0 && (modulus - baseQ) < (Z(1) << 30));
         const bool p_is_pos1 = (baseV == 1);
 
-        // Allocate ladder registers on GPU
-        uint32_t *d_v0 = nullptr, *d_v1 = nullptr, *d_qk = nullptr;
-        uint32_t *d_p = nullptr, *d_pneg = nullptr, *d_t0 = nullptr, *d_t1 = nullptr;
-        uint32_t *d_2pos = nullptr, *d_2neg = nullptr;
-        uint32_t *d_pq = nullptr, *d_2qk = nullptr, *d_qbase_c0 = nullptr, *d_qbase_c1 = nullptr;
-        uint32_t *d_p_c0 = nullptr, *d_p_c1 = nullptr;
-        std::vector<void*> lallocs;
-        auto lmalloc = [&](size_t cnt) {
-            uint32_t* ptr = nullptr; ck(cudaMalloc(&ptr, cnt * 4), "lucas alloc");
-            lallocs.push_back(ptr); return ptr;
-        };
+        ensure_lucas_scratch();
+        uint32_t *d_v0 = ld_v0, *d_v1 = ld_v1, *d_qk = ld_qk;
+        uint32_t *d_p = ld_p, *d_pneg = ld_pneg, *d_t0 = ld_t0, *d_t1 = ld_t1;
+        uint32_t *d_2pos = ld_2pos, *d_2neg = ld_2neg;
+        uint32_t *d_pq = ld_pq, *d_2qk = ld_2qk;
+        uint32_t *d_qbase_c0 = ld_qb_c0, *d_qbase_c1 = ld_qb_c1;
+        uint32_t *d_p_c0 = ld_hv0_c0, *d_p_c1 = ld_hv0_c1;
         cudaGraph_t lg[4] = {}; cudaGraphExec_t le[4] = {};
         auto cleanup = [&]() {
             for (int i = 0; i < 4; ++i) {
                 if (le[i]) cudaGraphExecDestroy(le[i]);
                 if (lg[i]) cudaGraphDestroy(lg[i]);
             }
-            for (void* p : lallocs) cudaFree(p);
         };
         try {
-            d_v0 = lmalloc(m); d_v1 = lmalloc(m); d_qk = lmalloc(m);
-            d_p = lmalloc(m); d_pneg = lmalloc(m); d_t0 = lmalloc(m); d_t1 = lmalloc(m);
-            d_2pos = lmalloc(m); d_2neg = lmalloc(m);
-            d_pq = lmalloc(m); d_2qk = lmalloc(m);
             encode(d_v0, Z(2) % modulus);
             encode(d_v1, baseV);
             encode(d_p, baseV);
             encode(d_pneg, baseV == 0 ? Z(0) : (modulus - baseV));
-            encode(d_2pos, Z(2) % modulus);
-            encode(d_2neg, modulus - (Z(2) % modulus));
             ck(cudaMemcpyAsync(d_qk, d_one_m, static_cast<size_t>(m) * 4, cudaMemcpyDeviceToDevice, stream), "lqk");
 
             if (!q_is_signed1) {
                 if (!p_is_pos1) {
-                    d_p_c0 = lmalloc(len); d_p_c1 = lmalloc(len);
                     ntt_full.cache<1>(d_p, d_p_c0, d_p_c1, m, stream);
                 }
-                d_qbase_c0 = lmalloc(len); d_qbase_c1 = lmalloc(len);
                 encode(d_t0, baseQ);
                 ntt_full.cache<1>(d_t0, d_qbase_c0, d_qbase_c1, m, stream);
             }
@@ -2507,7 +2655,6 @@ struct CudaMod::Impl {
                 }
             }
 
-            const unsigned total = bits(index);
             bool k_odd = false;
             for (unsigned done = 0; done < total; ++done) {
                 const bool bit1 = boost::multiprecision::bit_test(index, total - 1 - done);

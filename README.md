@@ -8,7 +8,9 @@ The intended performance advantage is on **large candidates**. Version 0.1.3 red
 
 Version **0.1.3** rewrites the CUDA backend around a 2.5-convolution half-length redundant Montgomery REDC and a hybrid `{1, 3, 5, 6} × 2^s` two-prime NTT, accelerates setup and small-base powers on the GPU, adds a sliding-window exponentiation path and a Montgomery-ladder Morrison with a Q=+1 preference, and removes the CPU O(n²) parsing and hex-formatting paths. See [release notes](docs/release-v0.1.3.md). The square-root proof criteria and conditional-helper meanings are unchanged.
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.3.1.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+Version **0.1.4** fixes the Morrison N+1 branch stall on large factorial quotients. Lucas buffers stay resident on the GPU, the `(U,V,Q)` double-add chain uses half-scaled NTT inputs instead of a CPU modular inverse, a small-exponent graph fast path reuses the captured graphs, and a GPU product-tree coprime check replaces per-factor CPU GCDs. `26951!/24341-1` (357,779 bits) now returns `PRIME` in **65.432 s** on an RTX 4060 Laptop, with the 552 branch calls taking 14.6 s and the 277 leaf checks 1.4 s. See [release notes](docs/release-v0.1.4.md).
+
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.4.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 
@@ -23,12 +25,13 @@ Version **0.1.3** rewrites the CUDA backend around a 2.5-convolution half-length
 
 Elapsed time in seconds; smaller is faster. GPU timings use an RTX 4060 Laptop (24 MB L2, CUDA 13.3); the PFGW CPU is an i9-14900HX.
 
-| Candidate | bits | Workload | RTX 4060, 0.1.3 | PFGW, i9-14900HX |
+| Candidate | bits | Workload | RTX 4060, 0.1.4 | PFGW, i9-14900HX |
 | --- | ---: | --- | ---: | ---: |
 | **RGFP-P19** | 2,019,977 | square / full proof | 0.107 ms / ≈240 s estimate | 5462.85 |
 | `2385^2386*2386^2387+1` | 53,554 | complete proof | 1.56–1.69 | 0.9464 |
 | `8670^8671*8671^8672+1` | 226,880 | complete proof | 8.50–9.09 | 22.0447 |
 | `2^4253-1` | 4,253 | Morrison complete proof | 0.275 | — |
+| `26951!/24341-1` | 357,779 | Morrison N+1 complete proof | 65.432 | — |
 
 The P19 result is conditional on the trusted P18 helper (`PRIME_ASSUMING_HELPERS`); its 4060 full-proof figure is an estimate from the measured square rate, not a completed run. The two power-product proofs returned `PRIME`. These are implementation/platform comparisons, not controlled GPU-only scaling measurements. A pre-0.1.3 RTX 5090 P19 run completed in 831.570 s. See [measurement provenance and limits](docs/performance.md).
 
@@ -36,7 +39,7 @@ The P19 result is conditional on the trusted P18 helper (`PRIME_ASSUMING_HELPERS
 
 Source belongs in Git; native Windows and Linux executables are distributed through [GitHub Releases](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest). Choose the `sm_86`, `sm_89`, `sm_100`, or `sm_120` build matching your GPU. The physical GPU validation coverage is listed in [validation](docs/validation.md).
 
-The 0.1.3.1 Linux binaries are built on Ubuntu 22.04.5 with CUDA 12.8 and require only GLIBC 2.34; the CUDA runtime, libstdc++ and libgcc are static. Windows builds use CUDA 13.3.
+The 0.1.4 Linux binaries are built on Ubuntu 22.04.5 with CUDA 12.8 and require only GLIBC 2.34; the CUDA runtime, libstdc++ and libgcc are static. Windows builds use CUDA 13.3.
 
 The examples below assume the chosen executable is in the current directory. Replace `sm_89` with your target. Long inputs are best supplied through `--file`.
 
@@ -188,6 +191,8 @@ Run `--self-test` on a GPU matching the selected build. Python validation tools 
 Cuda Prime Prover 是面向通用整数表达式的 CUDA PRP 检验与素性证明程序。它能处理嵌套 RGFP、广义费马数、幂乘积、阶乘/素数阶乘商及普通大整数，并同时分析表达式结构与展开后的 `N−1`、`N+1`，自动选择 Proth、Pocklington、Morrison 或 PRP 检验，也可以手动指定算法。
 
 **速度优势主要在较大的候选上体现。** 0.1.3 在 RTX 4060 Laptop 上把 202 万位 RGFP-P19 模数的单次平方从 **7.714 ms** 降到 **0.107 ms**，227 万位幂乘积完整证明从 **61.63 秒**降到约 **8.5–9.1 秒**。按实测平方速率推算，P19 完整证明在 4060 上约需 4 分钟（估计值，未完整跑完）。较小的候选上仍慢于通用 PFGW；完整数据和测试边界见[性能说明](docs/performance.md)。PFGW 对照使用 i9-14900HX；0.1.3 之前 RTX 5090 的 P19 完整证明为 831.570 秒。
+
+**0.1.4 修复大阶乘商 Morrison N+1 分支卡死。** Lucas 缓冲区改为 GPU 常驻，`(U,V,Q)` 双加链使用半缩放 NTT 输入而不再做 CPU 模逆；小指数走预捕获图快路径；`morrison()`/`pocklington()` 的逐因子 CPU GCD 改为 GPU 乘积树互素检测。`26951!/24341-1`（357,779 位）在 RTX 4060 Laptop 上以 **65.432 秒**返回 `PRIME`，552 次分支调用耗时 14.6 秒、277 次叶节点检查耗时 1.4 秒。
 
 解析器支持 `+ - * / % ^ ! #`、任意精度整数、括号以及 `abs/gcd/lcm/pow`。除法必须整除，幂为右结合，`n#` 表示所有不超过 n 的素数的乘积。当前上限为 4,194,304 bit，包含中间值。表达式覆盖广泛，但没有实现 PFGW 的脚本语言或全部表达式扩展。
 
