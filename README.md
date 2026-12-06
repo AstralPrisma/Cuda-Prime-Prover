@@ -10,7 +10,9 @@ Version **0.1.3** rewrites the CUDA backend around a 2.5-convolution half-length
 
 Version **0.1.4** fixes the Morrison N+1 branch stall on large factorial quotients. Lucas buffers stay resident on the GPU, the `(U,V,Q)` double-add chain uses half-scaled NTT inputs instead of a CPU modular inverse, a small-exponent graph fast path reuses the captured graphs, and a GPU product-tree coprime check replaces per-factor CPU GCDs. `26951!/24341-1` (357,779 bits) now returns `PRIME` in **65.432 s** on an RTX 4060 Laptop, with the 552 branch calls taking 14.6 s and the 277 leaf checks 1.4 s. See [release notes](docs/release-v0.1.4.md).
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.4.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+Version **0.1.5** adds a 3-pass fused mixed-radix top-group NTT, zero-bank-conflict `SWIZ64` coalesced carry kernels, and unified **CUDA 13** builds (Windows CUDA 13.3 + Ubuntu 22.04 CUDA 13.0, **NVIDIA Driver R580+ required**). On an RTX 5090, 1M-digit GFN16 (`1814570323033282^65536+1`) squaring speeds up by **+31.9%** (`0.0641 → 0.0486 ms/sq`). See [release notes](docs/release-v0.1.5.md).
+
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.5.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 
@@ -39,7 +41,7 @@ The P19 result is conditional on the trusted P18 helper (`PRIME_ASSUMING_HELPERS
 
 Source belongs in Git; native Windows and Linux executables are distributed through [GitHub Releases](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest). Choose the `sm_86`, `sm_89`, `sm_100`, or `sm_120` build matching your GPU. The physical GPU validation coverage is listed in [validation](docs/validation.md).
 
-The 0.1.4 Linux binaries are built on Ubuntu 22.04.5 with CUDA 12.8 and require only GLIBC 2.34; the CUDA runtime, libstdc++ and libgcc are static. Windows builds use CUDA 13.3.
+The 0.1.5 Linux binaries are built on Ubuntu 22.04 with CUDA 13.0 and require only GLIBC 2.34 (static CUDA runtime, libstdc++, and libgcc). Windows builds use CUDA 13.3. **Both Windows and Linux prebuilt binaries require NVIDIA Driver R580 or newer** (no CUDA Toolkit required).
 
 The examples below assume the chosen executable is in the current directory. Replace `sm_89` with your target. Long inputs are best supplied through `--file`.
 

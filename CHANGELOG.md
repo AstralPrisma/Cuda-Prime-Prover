@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.5 — 2026-12-07
+
+- Add 3-pass fused mixed-radix top-group NTT (`R ∈ {1, 3, 5}`, `G ∈ {4..8}`)
+  with zero-bank-conflict `C=32` shared memory, compact 1-root Montgomery
+  twiddles, half-zero forward skip, and `tile_log=12` for `len >= 262,144`.
+- Optimize `crt_linear_scale_carry_kernel` and `crt_cyclic_add_carry_kernel`
+  with `SWIZ64` shared memory, warp-shuffle 4-element boundary exchange,
+  coalesced `swiz32_8` stores, and coalesced `t_u32` loads.
+- Upgrade Linux release builds to Ubuntu 22.04 / CUDA 13.0.88 (`GLIBC 2.34`,
+  static CUDA/libstdc++/libgcc) alongside Windows CUDA 13.3. **NVIDIA Driver
+  R580+ is now required on both Windows and Linux.**
+- Measured on RTX 5090 (`sm_120`): 1M-digit `1814570323033282^65536+1`
+  squaring improves from 0.0641 ms/sq to **0.0486 ms/sq (+31.9%)**, bit-exact
+  residue SHA `6b90827ff472d0fa`.
+- Validation: `--self-test` PASS (183/183 checks) on both RTX 5090 Linux and
+  RTX 4060 Laptop Windows.
+
 ## 0.1.4 — 2026-12-05
 
 - Fix the Morrison N+1 branch stall on `26951!/24341-1`. The old path performed
