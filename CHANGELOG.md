@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6 — 2026-12-15
+
+- Fix missing `r.evidence` population in Morrison N+1 proof completion (`src/main.cpp`).
+- Cache small-exponent squaring graphs (`e_sq4`/`e_sq8`/`e_sq16`/`e_sq64`) and add 4-bit pattern CUDA graphs in `src/cuda_backend.cu` to reduce host launch overhead.
+- Rebuild all 4-SM (`sm_86`, `sm_89`, `sm_100`, `sm_120`) executables for Windows x64 (CUDA 13.3, Driver R580+) and Ubuntu 22.04 Linux x86-64 (CUDA 12.8, `max GLIBC 2.34`, static `cudart`/`libstdc++`/`libgcc`, Driver R570+).
+- Validation: `--self-test` PASS (183/183 checks) on both Windows and Linux (`sm_89`, RTX 4060 Laptop).
+
 ## 0.1.5 — 2026-12-07
 
 - Add 3-pass fused mixed-radix top-group NTT (`R ∈ {1, 3, 5}`, `G ∈ {4..8}`)

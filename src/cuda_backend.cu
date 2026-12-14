@@ -2055,12 +2055,12 @@ struct NttPlan {
         auto max_fused_G = [](int r) { return (r == 1) ? 8 : (r == 3) ? 7 : 6; };
 
         if (s >= 11) {
-            // Pick tile_log in {11, 12}: prefer tile_log=12 when Gu fits fused top (or s>=16), else 11!
-            if (allow_topfuse && s >= 16 && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
+            // Pick tile_log in {11, 12}: require total len >= 2^18 for tile4096 so high-SM GPUs stay saturated.
+            if (allow_topfuse && s >= 16 && ((om << s) >= (1 << 18)) && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
                 tile_log = 12;
             } else if (allow_topfuse && (s - 11) >= 4 && (s - 11) <= max_fused_G(om)) {
                 tile_log = 11;
-            } else if (s >= 12 && om == 3 && ((s - 12) % 4) == 1) {
+            } else if (s >= 12 && ((om << s) >= (1 << 18)) && om == 3 && ((s - 12) % 4) == 1) {
                 tile_log = 12;
             } else {
                 tile_log = 11;
@@ -2413,6 +2413,22 @@ struct CudaMod::Impl {
 
     cudaGraph_t g_sq = nullptr, g_mul = nullptr;
     cudaGraphExec_t e_sq = nullptr, e_mul = nullptr;
+    cudaGraph_t g_sq4 = nullptr, g_sq8 = nullptr, g_sq16 = nullptr, g_sq64 = nullptr;
+    cudaGraphExec_t e_sq4 = nullptr, e_sq8 = nullptr, e_sq16 = nullptr, e_sq64 = nullptr;
+
+    void ensure_sq_chain_graphs(unsigned need_bits) {
+        auto cap_n = [&](int n, cudaGraph_t& g, cudaGraphExec_t& e) {
+            if (e) return;
+            ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap sqN");
+            for (int i = 0; i < n; ++i) mont(d_a, d_a, d_a, true, 1u);
+            ck(cudaStreamEndCapture(stream, &g), "end sqN");
+            ck(cudaGraphInstantiate(&e, g, nullptr, nullptr, 0), "inst sqN");
+        };
+        if (need_bits >= 16) cap_n(4, g_sq4, e_sq4);
+        if (need_bits >= 32) cap_n(8, g_sq8, e_sq8);
+        if (need_bits >= 64) cap_n(16, g_sq16, e_sq16);
+        if (need_bits >= 256) cap_n(64, g_sq64, e_sq64);
+    }
 
     // Persistent lazy-allocated Lucas GPU registers (reused across all Morrison tree branches!)
     bool lucas_ready = false;
@@ -2716,6 +2732,14 @@ struct CudaMod::Impl {
     }
 
     void release() noexcept {
+        if (e_sq64) { cudaGraphExecDestroy(e_sq64); e_sq64 = nullptr; }
+        if (g_sq64) { cudaGraphDestroy(g_sq64); g_sq64 = nullptr; }
+        if (e_sq16) { cudaGraphExecDestroy(e_sq16); e_sq16 = nullptr; }
+        if (g_sq16) { cudaGraphDestroy(g_sq16); g_sq16 = nullptr; }
+        if (e_sq8) { cudaGraphExecDestroy(e_sq8); e_sq8 = nullptr; }
+        if (g_sq8) { cudaGraphDestroy(g_sq8); g_sq8 = nullptr; }
+        if (e_sq4) { cudaGraphExecDestroy(e_sq4); e_sq4 = nullptr; }
+        if (g_sq4) { cudaGraphDestroy(g_sq4); g_sq4 = nullptr; }
         if (e_sq) { cudaGraphExecDestroy(e_sq); e_sq = nullptr; }
         if (g_sq) { cudaGraphDestroy(g_sq); g_sq = nullptr; }
         if (e_mul) { cudaGraphExecDestroy(e_mul); e_mul = nullptr; }
@@ -2777,16 +2801,22 @@ struct CudaMod::Impl {
         if (a_mod == 1) return Z(1);
         const unsigned total = bits(e);
 
-        // FAST PATH 1: Small base a < 2^30 -> ZERO extra NTTs for 1-bits (fused scalar scale_a!)
+        // FAST PATH 1: Small base a < 2^30 -> ZERO extra NTTs for 1-bits (fused scalar scale_a + 4-bit pattern graphs!)
         if (a_mod < (Z(1) << 30)) {
             const uint32_t a32 = a_mod.convert_to<uint32_t>();
+            ensure_sq_chain_graphs(total);
             ck(cudaMemcpyAsync(d_a, d_one_m, static_cast<size_t>(m) * 4, cudaMemcpyDeviceToDevice, stream), "pow init 1");
-            cudaGraph_t g_sqa = nullptr, g_sq8 = nullptr, g_sq64 = nullptr;
-            cudaGraphExec_t e_sqa = nullptr, e_sq8 = nullptr, e_sq64 = nullptr;
+            cudaGraph_t g_sqa = nullptr;
+            cudaGraphExec_t e_sqa = nullptr;
+            cudaGraph_t g_p4[16] = {};
+            cudaGraphExec_t e_p4[16] = {};
+            const bool use_p4 = (total >= 128);
             auto cleanup = [&]() {
-                if (e_sq64) cudaGraphExecDestroy(e_sq64); if (g_sq64) cudaGraphDestroy(g_sq64);
-                if (e_sq8)  cudaGraphExecDestroy(e_sq8);  if (g_sq8)  cudaGraphDestroy(g_sq8);
-                if (e_sqa)  cudaGraphExecDestroy(e_sqa);  if (g_sqa)  cudaGraphDestroy(g_sqa);
+                for (int p = 0; p < 16; ++p) {
+                    if (e_p4[p]) cudaGraphExecDestroy(e_p4[p]);
+                    if (g_p4[p]) cudaGraphDestroy(g_p4[p]);
+                }
+                if (e_sqa) cudaGraphExecDestroy(e_sqa); if (g_sqa) cudaGraphDestroy(g_sqa);
             };
             try {
                 ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap sqa");
@@ -2794,35 +2824,41 @@ struct CudaMod::Impl {
                 ck(cudaStreamEndCapture(stream, &g_sqa), "end sqa");
                 ck(cudaGraphInstantiate(&e_sqa, g_sqa, nullptr, nullptr, 0), "inst sqa");
 
-                if (total >= 32) {
-                    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap sq8");
-                    for (int i = 0; i < 8; ++i) mont(d_a, d_a, d_a, true, 1u);
-                    ck(cudaStreamEndCapture(stream, &g_sq8), "end sq8");
-                    ck(cudaGraphInstantiate(&e_sq8, g_sq8, nullptr, nullptr, 0), "inst sq8");
-                }
-                if (total >= 256) {
-                    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap sq64");
-                    for (int i = 0; i < 64; ++i) mont(d_a, d_a, d_a, true, 1u);
-                    ck(cudaStreamEndCapture(stream, &g_sq64), "end sq64");
-                    ck(cudaGraphInstantiate(&e_sq64, g_sq64, nullptr, nullptr, 0), "inst sq64");
+                if (use_p4) {
+                    for (int pat = 1; pat < 16; ++pat) {
+                        ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap p4");
+                        for (int b = 3; b >= 0; --b) {
+                            mont(d_a, d_a, d_a, true, ((pat >> b) & 1) ? a32 : 1u);
+                        }
+                        ck(cudaStreamEndCapture(stream, &g_p4[pat]), "end p4");
+                        ck(cudaGraphInstantiate(&e_p4[pat], g_p4[pat], nullptr, nullptr, 0), "inst p4");
+                    }
                 }
                 unsigned done = 0;
                 unsigned last_sync = 0;
                 while (done < total) {
                     const unsigned bit = total - 1 - done;
-                    if (boost::multiprecision::bit_test(e, bit)) {
-                        ck(cudaGraphLaunch(e_sqa, stream), "launch sqa");
-                        ++done;
-                    } else {
+                    if (!boost::multiprecision::bit_test(e, bit)) {
                         unsigned run = 1;
                         while (done + run < total && !boost::multiprecision::bit_test(e, total - 1 - (done + run))) ++run;
                         unsigned rem = run;
                         if (e_sq64) while (rem >= 64) { ck(cudaGraphLaunch(e_sq64, stream), "sq64"); rem -= 64; }
                         if (e_sq8)  while (rem >= 8)  { ck(cudaGraphLaunch(e_sq8, stream), "sq8");   rem -= 8; }
+                        if (e_sq4)  while (rem >= 4)  { ck(cudaGraphLaunch(e_sq4, stream), "sq4");   rem -= 4; }
                         while (rem-- > 0) ck(cudaGraphLaunch(e_sq, stream), "sq1");
                         done += run;
+                    } else if (use_p4 && done + 4 <= total) {
+                        int pat = 0;
+                        for (int b = 0; b < 4; ++b) {
+                            pat = (pat << 1) | (boost::multiprecision::bit_test(e, total - 1 - (done + b)) ? 1 : 0);
+                        }
+                        ck(cudaGraphLaunch(e_p4[pat], stream), "launch p4");
+                        done += 4;
+                    } else {
+                        ck(cudaGraphLaunch(e_sqa, stream), "launch sqa");
+                        ++done;
                     }
-                    if (done - last_sync >= 512 || done == total) {
+                    if (done - last_sync >= 2048 || done == total) {
                         ck(cudaStreamSynchronize(stream), "pow sync");
                         last_sync = done;
                         if (progress) progress(done, total);
@@ -2849,6 +2885,7 @@ struct CudaMod::Impl {
         }
 
         // FAST PATH 2: Large base -> 4/5-bit sliding window with DIF-cached odd powers!
+        ensure_sq_chain_graphs(total);
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "meminfo win");
         int wbits = 1;
@@ -2863,15 +2900,11 @@ struct CudaMod::Impl {
         uint32_t *w0 = nullptr, *w1 = nullptr;
         std::vector<cudaGraph_t> mg(entries, nullptr);
         std::vector<cudaGraphExec_t> me(entries, nullptr);
-        cudaGraph_t g_sq4 = nullptr, g_sq16 = nullptr;
-        cudaGraphExec_t e_sq4 = nullptr, e_sq16 = nullptr;
         auto cleanup = [&]() {
             for (size_t i = 0; i < entries; ++i) {
                 if (me[i]) cudaGraphExecDestroy(me[i]);
                 if (mg[i]) cudaGraphDestroy(mg[i]);
             }
-            if (e_sq16) cudaGraphExecDestroy(e_sq16); if (g_sq16) cudaGraphDestroy(g_sq16);
-            if (e_sq4)  cudaGraphExecDestroy(e_sq4);  if (g_sq4)  cudaGraphDestroy(g_sq4);
             if (w1) cudaFree(w1);
             if (w0) cudaFree(w0);
         };
@@ -2898,20 +2931,9 @@ struct CudaMod::Impl {
                 ck(cudaStreamEndCapture(stream, &mg[k]), "end wm");
                 ck(cudaGraphInstantiate(&me[k], mg[k], nullptr, nullptr, 0), "inst wm");
             }
-            if (total >= 16) {
-                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap sq4");
-                for (int i = 0; i < 4; ++i) mont(d_a, d_a, d_a, true);
-                ck(cudaStreamEndCapture(stream, &g_sq4), "end sq4");
-                ck(cudaGraphInstantiate(&e_sq4, g_sq4, nullptr, nullptr, 0), "inst sq4");
-            }
-            if (total >= 64) {
-                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cap sq16");
-                for (int i = 0; i < 16; ++i) mont(d_a, d_a, d_a, true);
-                ck(cudaStreamEndCapture(stream, &g_sq16), "end sq16");
-                ck(cudaGraphInstantiate(&e_sq16, g_sq16, nullptr, nullptr, 0), "inst sq16");
-            }
             ck(cudaMemcpyAsync(d_a, d_one_m, static_cast<size_t>(m) * 4, cudaMemcpyDeviceToDevice, stream), "win init 1");
             auto do_sqs = [&](unsigned cnt) {
+                if (e_sq64) while (cnt >= 64) { ck(cudaGraphLaunch(e_sq64, stream), "sq64"); cnt -= 64; }
                 if (e_sq16) while (cnt >= 16) { ck(cudaGraphLaunch(e_sq16, stream), "sq16"); cnt -= 16; }
                 if (e_sq4)  while (cnt >= 4)  { ck(cudaGraphLaunch(e_sq4, stream), "sq4");   cnt -= 4; }
                 while (cnt-- > 0) ck(cudaGraphLaunch(e_sq, stream), "sq1");
@@ -2941,7 +2963,7 @@ struct CudaMod::Impl {
                     bit = low - 1;
                 }
                 const unsigned done = static_cast<unsigned>(static_cast<int>(total) - 1 - bit);
-                if (done - last_sync >= 512 || bit < 0) {
+                if (done - last_sync >= 2048 || bit < 0) {
                     ck(cudaStreamSynchronize(stream), "win sync");
                     last_sync = done;
                     if (progress) progress(done, total);

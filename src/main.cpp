@@ -753,6 +753,8 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     if ((selected == "morrison" || selected == "recursive-morrison")) {
       prove_factors(plan.plus);
       auto r = morrison(e, plan.plus);
+      r.evidence.insert(r.evidence.begin(), out.evidence.begin(),
+                        out.evidence.end());
       if (r.status != "UNPROVEN" || o.mode == "morrison")
         return r;
     }
@@ -994,7 +996,7 @@ static int run(const std::string &s, Options o) {
     record << json(r.evidence[i]);
   }
   record << "],\"expression\":" << json(s)
-         << ",\"version\":\"0.1.5\",\"completed_unix_seconds\":"
+         << ",\"version\":\"0.1.6\",\"completed_unix_seconds\":"
          << std::time(nullptr) << '}';
   const std::string full = record.str();
   if (!o.output)
@@ -1122,11 +1124,11 @@ int main(int argc, char **argv) {
         if (o.bases.empty())
           throw std::runtime_error("empty bases");
       } else if (a == "--version") {
-        std::cout << "CudaPrimeProver 0.1.5 (Dec 2026, exact NTT)\n";
+        std::cout << "CudaPrimeProver 0.1.6 (Dec 2026, exact NTT)\n";
         return 0;
       } else if (a == "--help" || a == "-h") {
         std::cout
-            << "CudaPrimeProver 0.1.5 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
+            << "CudaPrimeProver 0.1.6 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
                "FILE\n--backend cuda|cpu --device N --algorithm "
                "auto|mr|fermat|prove|proth|pocklington|morrison\n--plan "
                "--factor EXPR (repeatable)\n--factors FILE (+/- EXPR per line) "

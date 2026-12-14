@@ -12,7 +12,9 @@ Version **0.1.4** fixes the Morrison N+1 branch stall on large factorial quotien
 
 Version **0.1.5** adds a 3-pass fused mixed-radix top-group NTT, zero-bank-conflict `SWIZ64` coalesced carry kernels, and unified **CUDA 13** builds (Windows CUDA 13.3 + Ubuntu 22.04 CUDA 13.0, **NVIDIA Driver R580+ required**). On an RTX 5090, 1M-digit GFN16 (`1814570323033282^65536+1`) squaring speeds up by **+31.9%** (`0.0641 → 0.0486 ms/sq`). See [release notes](docs/release-v0.1.5.md).
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.5.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+Version **0.1.6** fixes missing `r.evidence` recording in Morrison proof results, caches small-power squaring graphs (`e_sq4/8/16/64`) alongside 4-bit pattern CUDA graphs, and ships portable 4-SM builds for Windows x64 (CUDA 13.3, R580+) and Ubuntu 22.04 Linux x86-64 (CUDA 12.8, `GLIBC 2.34`, static `cudart`/`libstdc++`/`libgcc`, R570+). See [release notes](docs/release-v0.1.6.md).
+
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.6.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 
