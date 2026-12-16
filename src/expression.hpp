@@ -114,7 +114,7 @@ inline Z fast_mul(const Z &a, const Z &b) {
   export_bits(a < 0 ? Z(-a) : a, std::back_inserter(la), 16, false);
   if (!sq) export_bits(b < 0 ? Z(-b) : b, std::back_inserter(lb), 16, false);
   const size_t na = la.size(), nb = sq ? na : lb.size();
-  if (std::min(na, nb) > 190000) return a * b;
+  if (std::min(na, nb) > 4000000) return a * b;
   size_t L = 1;
   while (L < na + nb) L <<= 1;
   if (L > (1u << 22)) return a * b;
@@ -340,16 +340,44 @@ class Parser {
                      : c >= 'a' && c <= 'f' ? c - 'a' + 10
                      : c >= 'A' && c <= 'F' ? c - 'A' + 10
                                             : 99;
-        if (d >= base)
-          break;
-        v *= base;
-        v += d;
+        if (d >= base) break;
         ++p;
-        if (bits(v) > limit)
-          fail("literal exceeds --max-bits");
       }
-      if (start == p)
-        fail("empty integer literal");
+      if (start == p) fail("empty integer literal");
+      const size_t nd = p - start;
+      if (base == 16) {
+        if ((nd - 1) * 4 >= limit) fail("literal exceeds --max-bits");
+        for (size_t i = start; i < p; ++i) {
+          char c = s[i];
+          unsigned d = c >= '0' && c <= '9' ? c - '0' : (c >= 'a' ? c - 'a' + 10 : c - 'A' + 10);
+          v = (v << 4) | d;
+        }
+      } else {
+        // O(D log^2 D) divide-and-conquer decimal parser using fast_mul!
+        auto pow10 = [&](size_t e) -> Z {
+          Z res = 1, b = 10;
+          while (e) {
+            if (e & 1) res = fast_mul(res, b);
+            e >>= 1;
+            if (e) b = fast_mul(b, b);
+          }
+          return res;
+        };
+        std::function<Z(size_t, size_t)> parse_dec = [&](size_t lo, size_t hi) -> Z {
+          if (hi - lo <= 18) {
+            uint64_t val = 0;
+            for (size_t i = lo; i < hi; ++i) val = val * 10ull + static_cast<uint64_t>(s[i] - '0');
+            return Z(val);
+          }
+          size_t mid = lo + (hi - lo) / 2;
+          Z left = parse_dec(lo, mid);
+          Z right = parse_dec(mid, hi);
+          Z p10 = pow10(hi - mid);
+          return fast_mul(left, p10) + right;
+        };
+        v = parse_dec(start, p);
+      }
+      if (bits(v) > limit) fail("literal exceeds --max-bits");
       return make(v);
     }
     if (p < s.size() && std::isalpha((unsigned char)s[p])) {

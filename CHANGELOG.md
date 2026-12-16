@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.7 — 2026-12-17
+
+- Add zero-DIF cached forward-NTT squaring (`ntt_tile2048_cached_sq_kernel` / `ntt_tile4096_cached_sq_kernel`) for Lucas/Morrison V-ladders (3 -> 2 forward NTTs/bit, +9.4% Morrison on RTX 4060).
+- Coalesce cached spectrum `mul` reads/writes in `tile2048`/`tile4096` (+14.8% Pocklington on RTX 4060) and add `sm_count >= 80`-gated `tile_log` selection for RTX 4090/5090 saturation without regressing RTX 4060.
+- Fix `g >= 22` `>> 3*g` shift UB in CRT carry kernels (`src/cuda_backend.cu`).
+- Raise host `fast_mul` cutoff from 190k to 4M limbs and replace `O(D^2)` decimal literal parser with `O(D log^2 D)` divide-and-conquer (`src/expression.hpp`).
+- Optimize Morrison factor selection (`src/main.cpp`) to avoid `O(B^2)` squaring and 2x over-selection.
+- Validation: `--self-test` PASS (183/183 checks) on both Windows (CUDA 13.3) and Linux (Ubuntu 22.04 CUDA 12.8, `max GLIBC 2.34`).
+
 ## 0.1.6 — 2026-12-15
 
 - Fix missing `r.evidence` population in Morrison N+1 proof completion (`src/main.cpp`).

@@ -1242,7 +1242,7 @@ __device__ __forceinline__ void tile2048_plane(
     dft8_dif_const<Tr>(x); dft8_dif_const<Tr>(x + 8);
     if constexpr (DifOnly) {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) r[base + cpos + t] = shoup_mul2<P>(x[t], scale_inv);
+        for (int t = 0; t < 16; ++t) r[base + tid + (t << 7)] = shoup_mul2<P>(x[t], scale_inv);
         return;
     }
     if constexpr (Square) {
@@ -1250,7 +1250,7 @@ __device__ __forceinline__ void tile2048_plane(
         for (int t = 0; t < 16; ++t) { const uint32_t v = x[t]; x[t] = mont_mul<P, NPRIME>(v, shoup_mul2<P>(v, scale_inv)); }
     } else {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + cpos + t]);
+        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + tid + (t << 7)]);
     }
     dft8_dit_const<Tr>(x); dft8_dit_const<Tr>(x + 8);
     #pragma unroll
@@ -1325,7 +1325,7 @@ __device__ __forceinline__ void tile4096_plane(
     dft16_dif_const<Tr>(x);
     if constexpr (DifOnly) {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) r[base + cpos + t] = shoup_mul2<P>(x[t], scale_inv);
+        for (int t = 0; t < 16; ++t) r[base + tid + (t << 8)] = shoup_mul2<P>(x[t], scale_inv);
         return;
     }
     if constexpr (Square) {
@@ -1333,7 +1333,7 @@ __device__ __forceinline__ void tile4096_plane(
         for (int t = 0; t < 16; ++t) { const uint32_t v = x[t]; x[t] = mont_mul<P, NPRIME>(v, shoup_mul2<P>(v, scale_inv)); }
     } else {
         #pragma unroll
-        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + cpos + t]);
+        for (int t = 0; t < 16; ++t) x[t] = mont_mul<P, NPRIME>(x[t], mul[base + tid + (t << 8)]);
     }
     dft16_dit_const<Tr>(x);
     #pragma unroll
@@ -1366,6 +1366,97 @@ __global__ __launch_bounds__(256, 4) void ntt_tile4096_kernel(
     __shared__ uint32_t s[4096 + 128];
     if (blockIdx.y == 0) tile4096_plane<PrimeTraits<0>, Square, DifOnly, InputMode>(u32_in, r0, mul0, tw_fwd_12_0, tw_fwd_8_0, tw_inv_8_0, tw_inv_12_0, scale_inv0, active, s);
     else                 tile4096_plane<PrimeTraits<1>, Square, DifOnly, InputMode>(u32_in, r1, mul1, tw_fwd_12_1, tw_fwd_8_1, tw_inv_8_1, tw_inv_12_1, scale_inv1, active, s);
+}
+
+
+template<typename Tr>
+__device__ __forceinline__ void tile2048_cached_sq_plane(
+    uint32_t* __restrict__ r, const uint32_t* __restrict__ mul,
+    const uint2* __restrict__ tw_inv_7, const uint2* __restrict__ tw_inv_11,
+    uint2 unscale_inv, uint32_t* __restrict__ s) {
+    constexpr uint32_t P = Tr::P, NPRIME = Tr::NPRIME;
+    const int tid = threadIdx.x, base = blockIdx.x << 11;
+    const int cpos = tid << 4;
+    uint32_t x[16];
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        const uint32_t v = mul[base + tid + (t << 7)];
+        const uint32_t orig = shoup_mul2<P>(v, unscale_inv);
+        x[t] = mont_mul<P, NPRIME>(orig, v);
+    }
+    dft8_dit_const<Tr>(x); dft8_dit_const<Tr>(x + 8);
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) s[smem_pad(cpos + t)] = x[t];
+    __syncthreads();
+    const int g7 = tid >> 3, j7 = tid & 7, pos7 = (g7 << 7) + j7;
+    x[0] = s[smem_pad(pos7)];
+    #pragma unroll
+    for (int t = 1; t < 16; ++t) x[t] = shoup_mul2<P>(s[smem_pad(pos7 + (t << 3))], __ldg(&tw_inv_7[(t - 1) * 8 + j7]));
+    dft16_dit_const<Tr>(x);
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) s[smem_pad(pos7 + (t << 3))] = x[t];
+    __syncthreads();
+    x[0] = s[smem_pad(tid)];
+    #pragma unroll
+    for (int t = 1; t < 16; ++t) x[t] = shoup_mul2<P>(s[smem_pad(tid + (t << 7))], __ldg(&tw_inv_11[(t - 1) * 128 + tid]));
+    dft16_dit_const<Tr>(x);
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) r[base + tid + (t << 7)] = x[t];
+}
+__global__ __launch_bounds__(128, 8) void ntt_tile2048_cached_sq_kernel(
+    uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
+    const uint32_t* __restrict__ mul0, const uint32_t* __restrict__ mul1,
+    const uint2* __restrict__ tw_inv_7_0,  const uint2* __restrict__ tw_inv_7_1,
+    const uint2* __restrict__ tw_inv_11_0, const uint2* __restrict__ tw_inv_11_1,
+    uint2 unscale0, uint2 unscale1) {
+    __shared__ uint32_t s[2048 + 64];
+    if (blockIdx.y == 0) tile2048_cached_sq_plane<PrimeTraits<0>>(r0, mul0, tw_inv_7_0, tw_inv_11_0, unscale0, s);
+    else                 tile2048_cached_sq_plane<PrimeTraits<1>>(r1, mul1, tw_inv_7_1, tw_inv_11_1, unscale1, s);
+}
+
+template<typename Tr>
+__device__ __forceinline__ void tile4096_cached_sq_plane(
+    uint32_t* __restrict__ r, const uint32_t* __restrict__ mul,
+    const uint2* __restrict__ tw_inv_8, const uint2* __restrict__ tw_inv_12,
+    uint2 unscale_inv, uint32_t* __restrict__ s) {
+    constexpr uint32_t P = Tr::P, NPRIME = Tr::NPRIME;
+    const int tid = threadIdx.x, base = blockIdx.x << 12;
+    const int cpos = tid << 4;
+    uint32_t x[16];
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) {
+        const uint32_t v = mul[base + tid + (t << 8)];
+        const uint32_t orig = shoup_mul2<P>(v, unscale_inv);
+        x[t] = mont_mul<P, NPRIME>(orig, v);
+    }
+    dft16_dit_const<Tr>(x);
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) s[smem_pad(cpos + t)] = x[t];
+    __syncthreads();
+    const int g8 = tid >> 4, j8 = tid & 15, pos8 = (g8 << 8) + j8;
+    x[0] = s[smem_pad(pos8)];
+    #pragma unroll
+    for (int t = 1; t < 16; ++t) x[t] = shoup_mul2<P>(s[smem_pad(pos8 + (t << 4))], __ldg(&tw_inv_8[(t - 1) * 16 + j8]));
+    dft16_dit_const<Tr>(x);
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) s[smem_pad(pos8 + (t << 4))] = x[t];
+    __syncthreads();
+    x[0] = s[smem_pad(tid)];
+    #pragma unroll
+    for (int t = 1; t < 16; ++t) x[t] = shoup_mul2<P>(s[smem_pad(tid + (t << 8))], __ldg(&tw_inv_12[(t - 1) * 256 + tid]));
+    dft16_dit_const<Tr>(x);
+    #pragma unroll
+    for (int t = 0; t < 16; ++t) r[base + tid + (t << 8)] = x[t];
+}
+__global__ __launch_bounds__(256, 4) void ntt_tile4096_cached_sq_kernel(
+    uint32_t* __restrict__ r0, uint32_t* __restrict__ r1,
+    const uint32_t* __restrict__ mul0, const uint32_t* __restrict__ mul1,
+    const uint2* __restrict__ tw_inv_8_0,  const uint2* __restrict__ tw_inv_8_1,
+    const uint2* __restrict__ tw_inv_12_0, const uint2* __restrict__ tw_inv_12_1,
+    uint2 unscale0, uint2 unscale1) {
+    __shared__ uint32_t s[4096 + 128];
+    if (blockIdx.y == 0) tile4096_cached_sq_plane<PrimeTraits<0>>(r0, mul0, tw_inv_8_0, tw_inv_12_0, unscale0, s);
+    else                 tile4096_cached_sq_plane<PrimeTraits<1>>(r1, mul1, tw_inv_8_1, tw_inv_12_1, unscale1, s);
 }
 
 // ==================== ZERO-CUB WARP-SHUFFLE CARRY & ARITHMETIC KERNELS ====================
@@ -1489,12 +1580,13 @@ __global__ __launch_bounds__(128, 6) void crt_linear_scale_carry_kernel(
             c4 = warp_tail[warp - 1][0]; c3 = warp_tail[warp - 1][1];
             c2 = warp_tail[warp - 1][2]; c1 = warp_tail[warp - 1][3];
         }
-        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+        const bool has_g3 = (g < 20);
+        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
         uint64_t carry = (b == 0 && tid == 0) ? static_cast<uint64_t>(add0) : 0ull;
         #pragma unroll
         for (int m = 0; m < 8; ++m) {
             const uint64_t c0 = loc[m];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             const uint64_t v = (s0 & mask) + (s_prev >> g);
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
             const uint64_t val = v * static_cast<uint64_t>(scale_a) + carry;
@@ -1607,12 +1699,13 @@ __global__ __launch_bounds__(128, 6) void crt_cyclic_add_carry_kernel(
             c2 = warp_tail[warp - 1][2]; c1 = warp_tail[warp - 1][3];
         }
         const int t8 = tid << 3;
-        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (c4 >> g3);
+        const bool has_g3 = (g < 20);
+        uint64_t s_prev = (c1 & mask) + ((c2 >> g) & mask) + ((c3 >> g2) & mask) + (has_g3 ? (c4 >> g3) : 0ull);
         uint64_t carry = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const uint64_t c0 = loc[j];
-            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (c3 >> g3);
+            const uint64_t s0 = (c0 & mask) + ((c1 >> g) & mask) + ((c2 >> g2) & mask) + (has_g3 ? (c3 >> g3) : 0ull);
             const uint64_t v = (s0 & mask) + (s_prev >> g);
             s_prev = s0; c3 = c2; c2 = c1; c1 = c0;
             const uint64_t val = v + static_cast<uint64_t>(sht[swiz32_8_fast(t8 + j)]) + carry;
@@ -2036,7 +2129,7 @@ struct NttPlan {
     int outer_m = 1, pow2_log = 5, len = 32, tile_log = 5;
     int top_fuse_G = 0; // 4..8 when fused 3-pass top group is active, else 0
     bool outer_radix6 = false;
-    uint2 scale_inv0{}, scale_inv1{};
+    uint2 scale_inv0{}, scale_inv1{}, unscale_inv0{}, unscale_inv1{};
     uint32_t *outer_fwd0 = nullptr, *outer_fwd1 = nullptr, *outer_inv0 = nullptr, *outer_inv1 = nullptr;
     // Fused top-group tiny L1/L2 twiddles (<= 32 KB total!)
     uint32_t *rad_col_f0 = nullptr, *rad_col_f1 = nullptr, *rad_col_i0 = nullptr, *rad_col_i1 = nullptr;
@@ -2055,12 +2148,14 @@ struct NttPlan {
         auto max_fused_G = [](int r) { return (r == 1) ? 8 : (r == 3) ? 7 : 6; };
 
         if (s >= 11) {
-            // Pick tile_log in {11, 12}: require total len >= 2^18 for tile4096 so high-SM GPUs stay saturated.
-            if (allow_topfuse && s >= 16 && ((om << s) >= (1 << 18)) && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
+            int sm_count = 32;
+            { int dev = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&pr, dev) == cudaSuccess) sm_count = pr.multiProcessorCount; }
+            const int min_len_t12 = (sm_count >= 80) ? (1 << 19) : (1 << 18);
+            if (allow_topfuse && s >= 16 && ((om << s) >= min_len_t12) && (s - 12) >= 4 && (s - 12) <= max_fused_G(om)) {
                 tile_log = 12;
             } else if (allow_topfuse && (s - 11) >= 4 && (s - 11) <= max_fused_G(om)) {
                 tile_log = 11;
-            } else if (s >= 12 && ((om << s) >= (1 << 18)) && om == 3 && ((s - 12) % 4) == 1) {
+            } else if (s >= 12 && ((om << s) >= min_len_t12) && om == 3 && ((s - 12) % 4) == 1) {
                 tile_log = 12;
             } else {
                 tile_log = 11;
@@ -2096,6 +2191,12 @@ struct NttPlan {
         const uint32_t sc0 = to_mont_host(inv0, kP0), sc1 = to_mont_host(inv1, kP1);
         scale_inv0 = make_uint2(sc0, shoup_host(sc0, kP0));
         scale_inv1 = make_uint2(sc1, shoup_host(sc1, kP1));
+        const uint32_t invR0 = pow_mod_host(static_cast<uint32_t>((1ull << 32) % kP0), kP0 - 2u, kP0);
+        const uint32_t invR1 = pow_mod_host(static_cast<uint32_t>((1ull << 32) % kP1), kP1 - 2u, kP1);
+        const uint32_t us0 = static_cast<uint32_t>((static_cast<uint64_t>(len) * invR0) % kP0);
+        const uint32_t us1 = static_cast<uint32_t>((static_cast<uint64_t>(len) * invR1) % kP1);
+        unscale_inv0 = make_uint2(us0, shoup_host(us0, kP0));
+        unscale_inv1 = make_uint2(us1, shoup_host(us1, kP1));
 
         if (top_fuse_G > 0) {
             const int Q = 1 << top_fuse_G, RL = Q >> 4, S = 1 << tile_log, Pm = Q * S;
@@ -2325,6 +2426,22 @@ struct NttPlan {
         else          launch_tile_mode<Square, false, FirstMode>(u32_src, r0, r1, mul0, mul1, active, stream);
         launch_outer_dit(r0, r1, stream);
     }
+
+    // Zero-DIF square directly from already-cached forward NTT (mul0, mul1) -> skips ENTIRE forward NTT!
+    bool convolve_cached_sq(uint32_t* r0, uint32_t* r1,
+                            const uint32_t* mul0, const uint32_t* mul1, cudaStream_t stream) const {
+        if (tile_log != 11 && tile_log != 12) return false;
+        const dim3 gr(len >> tile_log, 2);
+        if (tile_log == 11) {
+            ntt_tile2048_cached_sq_kernel<<<gr, 128, 0, stream>>>(
+                r0, r1, mul0, mul1, tile_inv_lo0, tile_inv_lo1, tile_inv_hi0, tile_inv_hi1, unscale_inv0, unscale_inv1);
+        } else {
+            ntt_tile4096_cached_sq_kernel<<<gr, 256, 0, stream>>>(
+                r0, r1, mul0, mul1, tile_inv_lo0, tile_inv_lo1, tile_inv_hi0, tile_inv_hi1, unscale_inv0, unscale_inv1);
+        }
+        launch_outer_dit(r0, r1, stream);
+        return true;
+    }
 };
 
 // Host conversions between Boost cpp_int Z and base-2^g uint32_t limbs!
@@ -2489,7 +2606,9 @@ struct CudaMod::Impl {
               bool square = false, uint32_t scale_a = 1u,
               const uint32_t* cached0 = nullptr, const uint32_t* cached1 = nullptr) {
         // Conv 1 (length 2*m): T = x * y * scale_a
-        if (square) {
+        if (square && cached0 != nullptr && ntt_full.convolve_cached_sq(r0, r1, cached0, cached1, stream)) {
+            // Reused pre-cached forward NTT directly!
+        } else if (square) {
             ntt_full.convolve<true, 1>(x, r0, r1, nullptr, nullptr, m, stream);
         } else if (cached0 != nullptr) {
             ntt_full.convolve<false, 1>(x, r0, r1, cached0, cached1, m, stream);
@@ -3186,14 +3305,14 @@ struct CudaMod::Impl {
                     ntt_full.cache<1>(d_v0, cmul0, cmul1, m, stream);
                     mont(d_v1, nullptr, d_t1, false, 1u, cmul0, cmul1); // d_t1 = V0*V1
                     sub_mod_2n(d_t1, p_term, d_v1);                     // V1 = V0*V1 - P*Qk
-                    mont(d_v0, nullptr, d_t0, false, 1u, cmul0, cmul1); // d_t0 = V0^2 (reuses cached V0!)
+                    mont(d_v0, nullptr, d_t0, true, 1u, cmul0, cmul1); // d_t0 = V0^2 (ZERO-DIF reuse of cached V0!)
                     sub_mod_2n(d_t0, two_q, d_v0);                      // V0 = V0^2 - 2*Qk
                 } else {
                     const uint32_t* two_q_next = (qk_neg ^ q_is_neg1) ? d_2neg : d_2pos;
                     ntt_full.cache<1>(d_v1, cmul0, cmul1, m, stream);
                     mont(d_v0, nullptr, d_t0, false, 1u, cmul0, cmul1); // d_t0 = V0*V1
                     sub_mod_2n(d_t0, p_term, d_v0);                     // V0 = V0*V1 - P*Qk
-                    mont(d_v1, nullptr, d_t1, false, 1u, cmul0, cmul1); // d_t1 = V1^2 (reuses cached V1!)
+                    mont(d_v1, nullptr, d_t1, true, 1u, cmul0, cmul1); // d_t1 = V1^2 (ZERO-DIF reuse of cached V1!)
                     sub_mod_2n(d_t1, two_q_next, d_v1);                 // V1 = V1^2 - 2*Qk*Q
                 }
             };
@@ -3211,7 +3330,7 @@ struct CudaMod::Impl {
                     ntt_full.cache<1>(d_v0, cmul0, cmul1, m, stream);
                     mont(d_v1, nullptr, d_t1, false, 1u, cmul0, cmul1);
                     sub_mod_2n(d_t1, pq_ptr, d_v1);
-                    mont(d_v0, nullptr, d_t0, false, 1u, cmul0, cmul1);
+                    mont(d_v0, nullptr, d_t0, true, 1u, cmul0, cmul1);
                     sub_mod_2n(d_t0, d_2qk, d_v0);
                     mont(d_qk, d_qk, d_qk, true, 1u); // Qk = Qk^2
                 } else {
@@ -3221,7 +3340,7 @@ struct CudaMod::Impl {
                     ntt_full.cache<1>(d_v1, cmul0, cmul1, m, stream);
                     mont(d_v0, nullptr, d_t0, false, 1u, cmul0, cmul1);
                     sub_mod_2n(d_t0, pq_ptr, d_v0);
-                    mont(d_v1, nullptr, d_t1, false, 1u, cmul0, cmul1);
+                    mont(d_v1, nullptr, d_t1, true, 1u, cmul0, cmul1);
                     sub_mod_2n(d_t1, d_2qk, d_v1);
                     if (q_is_small_pos) {
                         mont(d_qk, d_qk, d_qk, true, baseQ.convert_to<uint32_t>());

@@ -451,7 +451,9 @@ static Result morrison(Engine &e, const cp::Side &s) {
   }
   // Include a factor reserve: certify any successful subset from this one
   // sequence, rather than rerunning the large root when a small q fails.
-  const Z reserve_bound = e.n * e.n * e.n;
+  // Select minimal proven factor subset with F > sqrt(N) plus a modest 64-bit reserve
+  // (avoids 2x factor bloat from F^4 > N^3 AND eliminates O(B^2) Boost squaring inside the loop!)
+  const uint64_t need_bits = (static_cast<uint64_t>(cp::bits(e.n)) + 1) / 2 + 64;
   cp::Side selected = s;
   selected.F = 1;
   selected.factors.clear();
@@ -461,13 +463,17 @@ static Result morrison(Engine &e, const cp::Side &s) {
     return uint64_t(cp::bits(a.q)) * a.exponent >
            uint64_t(cp::bits(b.q)) * b.exponent;
   });
+  uint64_t acc_bits = 0;
   for (const auto &f : candidates)
     if (f.proven || f.assumed) {
       selected.factors.push_back(f);
-      selected.F *= cp::powz(f.q, f.exponent);
-      Z square = selected.F * selected.F;
-      if (square * square > reserve_bound)
-        break;
+      Z qpow = cp::powz(f.q, f.exponent);
+      selected.F = cp::fast_mul(selected.F, qpow);
+      acc_bits = cp::bits(selected.F);
+      if (acc_bits >= need_bits) {
+        Z fm1 = selected.F - 1;
+        if (cp::fast_mul(fm1, fm1) > e.n) break;
+      }
     }
   std::vector<cp::Factor> pending;
   for (const auto &f : selected.factors)
