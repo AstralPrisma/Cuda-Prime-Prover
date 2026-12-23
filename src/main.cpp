@@ -3,31 +3,44 @@
 #include "backend.hpp"
 #include "result_output.hpp"
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <ctime>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <queue>
 #include <random>
 #include <set>
 #include <sstream>
+
 namespace cp = cpprove;
 using cp::Z;
 using Clock = std::chrono::steady_clock;
+
 static volatile std::sig_atomic_t stopped = 0;
 static void signal_stop(int) { stopped = 1; }
 static double seconds(Clock::time_point t) {
   return std::chrono::duration<double>(Clock::now() - t).count();
 }
+
 static std::string hex(const Z &n) {
   if (n == 0)
     return "0";
+  const bool neg = (n < 0);
+  Z tmp;
+  const Z *pn = &n;
+  if (neg) {
+    tmp = -n;
+    pn = &tmp;
+  }
   std::vector<uint8_t> bytes;
-  export_bits(n < 0 ? Z(-n) : n, std::back_inserter(bytes), 8, true);
+  bytes.reserve((cp::bits(*pn) + 7u) / 8u + 1u);
+  export_bits(*pn, std::back_inserter(bytes), 8, true);
   static constexpr char lut[] = "0123456789abcdef";
   std::string out;
-  out.reserve(bytes.size() * 2 + (n < 0 ? 1 : 0));
-  if (n < 0)
+  out.reserve(bytes.size() * 2 + (neg ? 1 : 0));
+  if (neg)
     out.push_back('-');
   bool started = false;
   for (uint8_t b : bytes) {
@@ -45,12 +58,15 @@ static std::string hex(const Z &n) {
   }
   return started ? out : "0";
 }
+
 static std::string json(const std::string &s) {
-  std::string r = "\"";
+  std::string r;
+  r.reserve(s.size() + 8);
+  r.push_back('"');
   for (unsigned char c : s) {
     if (c == '"' || c == '\\') {
       r += '\\';
-      r += c;
+      r += static_cast<char>(c);
     } else if (c == '\n')
       r += "\\n";
     else if (c == '\r')
@@ -60,10 +76,12 @@ static std::string json(const std::string &s) {
     else if (c < 32)
       r += '?';
     else
-      r += c;
+      r += static_cast<char>(c);
   }
-  return r + '"';
+  r.push_back('"');
+  return r;
 }
+
 struct Options {
   std::string expr, file, batch, backend = "cuda", mode = "auto", factorfile;
   unsigned budget_ms = 2000;
@@ -82,6 +100,7 @@ struct Options {
   std::vector<cp::Tree> hints;
   std::vector<cp::Helper> helpers;
 };
+
 static unsigned number(const std::string &s, unsigned max = UINT32_MAX) {
   size_t end = 0;
   auto x = std::stoull(s, &end);
@@ -89,6 +108,7 @@ static unsigned number(const std::string &s, unsigned max = UINT32_MAX) {
     throw std::runtime_error("invalid numeric option: " + s);
   return unsigned(x);
 }
+
 struct Engine {
   const Z &n;
   const Options &o;
@@ -102,10 +122,20 @@ struct Engine {
   Z multiply(const Z &a, const Z &b) {
     if (stopped)
       throw std::runtime_error("interrupted; no result claimed");
-    Z r = gpu ? gpu->multiply(a, b) : cp::mod(a * b, n);
-    if (gpu && o.verify && r != cp::mod(a * b, n))
+    Z r = gpu ? gpu->multiply(a, b) : cp::mod(cp::fast_mul(a, b), n);
+    if (gpu && o.verify && r != cp::mod(cp::fast_mul(a, b), n))
       throw std::runtime_error("CPU multiply MISMATCH");
     return r;
+  }
+  Z batch_mul_mod(const std::vector<Z> &vals, size_t l, size_t h) {
+    if (stopped)
+      throw std::runtime_error("interrupted; no result claimed");
+    if (gpu && !o.verify)
+      return gpu->batch_mul_mod(vals, l, h);
+    Z prod = cp::mod(vals[l], n);
+    for (size_t i = l + 1; i < h; ++i)
+      prod = multiply(prod, vals[i]);
+    return prod;
   }
   Z power(const Z &a, const Z &e,
           const std::string &label = "modular exponentiation") {
@@ -118,7 +148,7 @@ struct Engine {
       r = gpu->power(a, e, [&](unsigned done, unsigned total) {
         if (stopped)
           throw std::runtime_error("interrupted; no result claimed");
-        if (!o.quiet && seconds(last) >= o.progress_interval) {
+        if (!o.quiet && seconds(last) >= o.progress_interval && done > 0) {
           double elapsed = seconds(start);
           std::cerr << "phase " << power_phase << " [" << label << "] progress "
                     << done << '/' << total << " bits, " << std::fixed
@@ -138,150 +168,164 @@ struct Engine {
     return r;
   }
 };
-static int jacobi(Z a, Z n) {
-  a = cp::mod(a, n);
-  int s = 1;
-  while (a != 0) {
-    while ((a & 1) == 0) {
-      a >>= 1;
-      unsigned r = (n & 7).convert_to<unsigned>();
-      if (r == 3 || r == 5)
-        s = -s;
-    }
-    std::swap(a, n);
-    if ((a & 3) == 3 && (n & 3) == 3)
-      s = -s;
-    a %= n;
-  }
-  return n == 1 ? s : 0;
+
+static int jacobi(int64_t a, const Z &n) {
+  return fast_bigmul::jacobi_i64(a, n);
 }
+
+static int jacobi_z(const Z &a, const Z &n) {
+  if (cp::bits(a) <= 62) {
+    int64_t a64 = a.convert_to<int64_t>();
+    return fast_bigmul::jacobi_i64(a64, n);
+  }
+  Z aa = cp::mod(a, n), nn = n;
+  int s = 1;
+  while (aa != 0) {
+    unsigned tz = boost::multiprecision::lsb(aa);
+    if (tz) {
+      aa >>= tz;
+      if (tz & 1u) {
+        unsigned r = static_cast<unsigned>(nn.backend().limbs()[0] & 7u);
+        if (r == 3 || r == 5)
+          s = -s;
+      }
+    }
+    std::swap(aa, nn);
+    if ((aa.backend().limbs()[0] & 3u) == 3u &&
+        (nn.backend().limbs()[0] & 3u) == 3u)
+      s = -s;
+    aa = cp::mod(aa, nn);
+  }
+  return nn == 1 ? s : 0;
+}
+
 struct Result {
   std::string status, method;
   std::vector<std::string> evidence;
 };
+
 struct LucasPair {
   Z u, v, q;
 };
-static LucasPair lucas_pair_power(Engine &e, const LucasPair &base,
-                                  const Z &index, const Z &D,
-                                  const std::string &label) {
+
+static cp::LucasVResult lucas_v_cpu(const Z &n, const Z &baseV_in,
+                                    const Z &baseQ_in, const Z &index,
+                                    bool need_v1) {
+  const Z P = cp::mod(baseV_in, n), Q = cp::mod(baseQ_in, n);
+  if (index == 0)
+    return {Z(2) % n, P, Z(1) % n};
+  if (index == 1) {
+    Z v2 = need_v1 ? cp::mod(cp::fast_sqr(P) - 2 * Q, n) : Z(0);
+    return {P, v2, Q};
+  }
+  Z v0 = Z(2) % n, v1 = P, qk = Z(1) % n;
+  const unsigned total = cp::bits(index);
+  for (unsigned done = 0; done < total; ++done) {
+    if (stopped)
+      throw std::runtime_error("interrupted; no result claimed");
+    const bool bit1 = boost::multiprecision::bit_test(index, total - 1u - done);
+    if (!bit1) {
+      Z nv1 = cp::mod(cp::fast_mul(v0, v1) - cp::fast_mul(P, qk), n);
+      Z nv0 = cp::mod(cp::fast_sqr(v0) - 2 * qk, n);
+      v0 = std::move(nv0);
+      v1 = std::move(nv1);
+      qk = cp::mod(cp::fast_sqr(qk), n);
+    } else {
+      Z nv0 = cp::mod(cp::fast_mul(v0, v1) - cp::fast_mul(P, qk), n);
+      Z qkq = cp::mod(cp::fast_mul(qk, Q), n);
+      Z nv1 = cp::mod(cp::fast_sqr(v1) - 2 * qkq, n);
+      v0 = std::move(nv0);
+      v1 = std::move(nv1);
+      qk = cp::mod(cp::fast_mul(qk, qkq), n);
+    }
+  }
+  return {v0, need_v1 ? v1 : Z(0), qk};
+}
+
+static cp::LucasVResult lucas_v_power(Engine &e, const Z &baseV, const Z &baseQ,
+                                      const Z &index, bool need_v1,
+                                      const std::string &label) {
+  if (stopped)
+    throw std::runtime_error("interrupted; no result claimed");
+  auto stage_start = Clock::now();
+  cp::LucasVResult r;
   if (e.gpu) {
-    auto stage_start = Clock::now();
-    auto r = e.gpu->lucas_pair_power(
-        base.u, base.v, base.q, index, D,
-        [&](unsigned done, unsigned total) {
+    r = e.gpu->lucas_v_power(
+        baseV, baseQ, index, need_v1, [&](unsigned done, unsigned total) {
           if (stopped)
             throw std::runtime_error("interrupted; no result claimed");
-          if (!e.o.quiet && seconds(e.last) >= e.o.progress_interval) {
+          if (!e.o.quiet && seconds(e.last) >= e.o.progress_interval &&
+              done > 0) {
             std::cerr << "Lucas progress " << done << '/' << total
                       << " bits, elapsed " << seconds(e.o.started)
                       << " s, stage ETA "
-                      << (total - done) * seconds(stage_start) / done
-                      << " s [" << label << "]\n";
+                      << (total - done) * seconds(stage_start) / done << " s ["
+                      << label << "]\n";
             e.last = Clock::now();
           }
         });
     if (e.o.verify) {
-      Options cpu_options = e.o;
-      cpu_options.backend = "cpu";
-      cpu_options.quiet = true;
-      Engine cpu_engine(e.n, cpu_options);
-      LucasPair ref = lucas_pair_power(cpu_engine, base, index, D, label);
-      if (r.u != ref.u || r.v != ref.v || r.q != ref.q)
-        throw std::runtime_error("CPU Lucas pair MISMATCH; result invalid");
+      auto ref = lucas_v_cpu(e.n, baseV, baseQ, index, need_v1);
+      if (r.v0 != ref.v0 || (need_v1 && r.v1 != ref.v1) || r.q != ref.q)
+        throw std::runtime_error("CPU Lucas V MISMATCH; result invalid");
     }
-    return {r.u, r.v, r.q};
+    return r;
   }
-  if (index <= 0)
-    throw std::runtime_error("Lucas index must be positive");
-  auto half = [&](const Z &x) -> Z {
-    Z y = cp::mod(x, e.n);
-    if ((y & 1) != 0)
-      y += e.n;
-    return Z(y >> 1);
-  };
-  auto add = [&](const LucasPair &a, const LucasPair &b) {
-    return LucasPair{
-        half(e.multiply(a.u, b.v) + e.multiply(b.u, a.v)),
-        half(e.multiply(a.v, b.v) +
-             e.multiply(D, e.multiply(a.u, b.u))),
-        e.multiply(a.q, b.q)};
-  };
-  auto twice = [&](const LucasPair &a) {
-    return LucasPair{e.multiply(a.u, a.v),
-                     cp::mod(e.multiply(a.v, a.v) - 2 * a.q, e.n),
-                     e.multiply(a.q, a.q)};
-  };
-  LucasPair result{0, 2, 1};
-  unsigned total = cp::bits(index);
-  auto start = Clock::now();
-  for (unsigned j = total; j > 0; --j) {
-    if (stopped)
-      throw std::runtime_error("interrupted; no result claimed");
-    result = twice(result);
-    if (boost::multiprecision::bit_test(index, j - 1))
-      result = add(result, base);
-    if (!e.o.quiet && seconds(e.last) >= e.o.progress_interval) {
-      unsigned done = total - j + 1;
-      std::cerr << "Lucas progress " << done << '/' << total
-                << " bits, elapsed " << seconds(e.o.started)
-                << " s, stage ETA " << (total - done) * seconds(start) / done
-                << " s [" << label << "]\n";
-      e.last = Clock::now();
-    }
-  }
-  return result;
+  return lucas_v_cpu(e.n, baseV, baseQ, index, need_v1);
 }
-static Z lucasU(Engine &e, const Z &index, int P, int Q) {
-  Z U = 0, V = 2, Qk = 1, D = Z(P) * P - 4 * Q;
-  auto half = [&](Z x) {
-    x = cp::mod(x, e.n);
-    if ((x & 1) != 0)
-      x += e.n;
-    return Z(x >> 1);
-  };
-  auto start = Clock::now();
-  unsigned total = cp::bits(index);
-  for (unsigned j = total; j > 0; --j) {
-    U = e.multiply(U, V);
-    V = cp::mod(e.multiply(V, V) - 2 * Qk, e.n);
-    Qk = e.multiply(Qk, Qk);
-    if (boost::multiprecision::bit_test(index, j - 1)) {
-      Z u = half(P * U + V), v = half(D * U + P * V);
-      U = u;
-      V = v;
-      Qk = cp::mod(Qk * Q, e.n);
-    }
-    if (!e.o.quiet && seconds(e.last) >= e.o.progress_interval) {
-      unsigned done = total - j + 1;
-      std::cerr << "Lucas progress " << done << '/' << total
-                << " bits, elapsed " << seconds(e.o.started) << " s, stage ETA "
-                << (total - done) * seconds(start) / done << " s\n";
-      e.last = Clock::now();
-    }
+
+// Huffman bit-length-weighted binary product tree: globally minimizes sum(w_j * depth_j)!
+struct HNode {
+  Z prod;
+  int left = -1, right = -1;
+  int leaf_idx = -1; // >= 0 iff leaf
+};
+
+static int build_huffman_product_tree(const std::vector<cp::Factor> &factors,
+                                      std::vector<HNode> &nodes) {
+  nodes.clear();
+  nodes.reserve(2 * factors.size());
+  using QItem = std::pair<double, int>;
+  std::priority_queue<QItem, std::vector<QItem>, std::greater<QItem>> pq;
+  for (size_t i = 0; i < factors.size(); ++i) {
+    int id = static_cast<int>(nodes.size());
+    nodes.push_back(HNode{factors[i].q, -1, -1, static_cast<int>(i)});
+    double w = (cp::bits(factors[i].q) <= 53)
+                   ? std::log2(static_cast<double>(factors[i].q.convert_to<uint64_t>()))
+                   : (static_cast<double>(cp::bits(factors[i].q)) - 0.5);
+    pq.push({w, id});
   }
-  return U;
+  while (pq.size() > 1) {
+    auto [wa, a] = pq.top();
+    pq.pop();
+    auto [wb, b] = pq.top();
+    pq.pop();
+    int id = static_cast<int>(nodes.size());
+    nodes.push_back(HNode{cp::fast_mul(nodes[a].prod, nodes[b].prod), a, b, -1});
+    pq.push({wa + wb, id});
+  }
+  return pq.top().second;
 }
-static LucasPair lucas_index_one(int P, int Q) { return LucasPair{1, P, Q}; }
 
 // Exact batch coprimality check using GPU modular product + binary-split fallback.
-// Mathematically identical to testing gcd(vals[j], N) for every j, but takes 1 GCD instead of k!
 static bool batch_check_coprime(Engine &e, const std::vector<Z> &vals,
-                                std::vector<bool> &is_unit, Z &nontrivial_factor) {
+                                std::vector<bool> &is_unit,
+                                Z &nontrivial_factor) {
   const size_t k = vals.size();
   is_unit.assign(k, false);
   std::vector<size_t> nz;
   nz.reserve(k);
-  for (size_t j = 0; j < k; ++j) {
+  for (size_t j = 0; j < k; ++j)
     if (vals[j] != 0)
       nz.push_back(j);
-  }
   if (nz.empty())
     return true;
+  std::vector<Z> nz_vals;
+  nz_vals.reserve(nz.size());
+  for (size_t idx : nz)
+    nz_vals.push_back(vals[idx]);
   std::function<bool(size_t, size_t)> solve = [&](size_t l, size_t h) -> bool {
-    Z prod = vals[nz[l]];
-    for (size_t i = l + 1; i < h; ++i)
-      prod = e.multiply(prod, vals[nz[i]]);
+    Z prod = e.batch_mul_mod(nz_vals, l, h);
     Z g = cp::gcd(prod, e.n);
     if (g == 1) {
       for (size_t i = l; i < h; ++i)
@@ -292,39 +336,42 @@ static bool batch_check_coprime(Engine &e, const std::vector<Z> &vals,
       nontrivial_factor = g;
       return false;
     }
-    if (h - l == 1) {
-      // vals[nz[l]] == 0 mod N (degenerate residue, not coprime)
-      return true;
-    }
+    if (h - l == 1)
+      return true; // degenerate 0 mod N
     size_t mid = l + (h - l) / 2;
     return solve(l, mid) && solve(mid, h);
   };
   return solve(0, nz.size());
 }
 
-static Result pocklington(Engine &e, const cp::Side &s) {
-  Result r{"UNPROVEN", "Pocklington N-1 (shared exponent tree)", {}};
-  if (s.F * s.F <= e.n) {
-    r.evidence.push_back("insufficient usable factorization: F^2 <= N");
-    return r;
-  }
-  std::vector<cp::Factor> pending;
-  const auto selected = cp::proof_subset(s, e.n, -1);
-  for (const auto &f : selected.factors)
-    if (f.proven || f.assumed)
-      pending.push_back(f);
+// Reusable Pocklington core: certifies factors of N-1 up to target_check (returns certified F1 + evidence).
+struct SideCert {
+  bool composite = false;
   Z certified = 1;
   bool conditional = false;
-  // Prefer quadratic nonresidues even when q=2 is not in the selected subset.
-  // Keep the remaining bases as a fallback: odd-q proofs do not require this
-  // preference, and a candidate may have no nonresidue in the bounded range.
+  std::vector<std::string> evidence;
+  std::string composite_reason;
+};
+
+static SideCert run_pocklington_core(Engine &e, const cp::Side &s,
+                                     const std::vector<cp::Factor> &selected_factors,
+                                     bool stop_when_sq_gt_n) {
+  SideCert out;
+  std::vector<cp::Factor> pending;
+  for (const auto &f : selected_factors)
+    if (f.proven || f.assumed)
+      pending.push_back(f);
+  if (pending.empty())
+    return out;
+
   std::set<unsigned> known_divisors;
   for (const auto &f : s.factors)
     if (f.proven && f.q <= 2000000)
       known_divisors.insert(f.q.convert_to<unsigned>());
   std::vector<unsigned> proving_bases, fallback;
-  std::vector<bool> composite(2000001);
+  std::vector<uint8_t> composite(2000001, 0);
   auto search_start = Clock::now();
+  const unsigned n_mod4 = static_cast<unsigned>(e.n.backend().limbs()[0] & 3u);
   for (unsigned base = 2; base <= 2000000 && proving_bases.size() < 64;
        ++base) {
     if (composite[base])
@@ -332,31 +379,47 @@ static Result pocklington(Engine &e, const cp::Side &s) {
     if (uint64_t(base) * base <= 2000000)
       for (unsigned multiple = base * base; multiple <= 2000000;
            multiple += base)
-        composite[multiple] = true;
+        composite[multiple] = 1;
     if (fallback.size() < 64)
       fallback.push_back(base);
-    // If p divides N-1 and N=1 mod 4, reciprocity gives (p/N)=1.
-    // This cheaply skips all the already-known small primes of N!/K+1.
-    if (base != 2 && (e.n & 3) == 1 && known_divisors.count(base))
+    if (base != 2 && n_mod4 == 1 && known_divisors.count(base))
       continue;
     if (seconds(search_start) > 2.0)
       break;
-    if (jacobi(base, e.n) == -1)
+    if (jacobi(static_cast<int64_t>(base), e.n) == -1)
       proving_bases.push_back(base);
   }
   for (unsigned base : fallback)
     if (std::find(proving_bases.begin(), proving_bases.end(), base) ==
         proving_bases.end())
       proving_bases.push_back(base);
+
+  // If no small prime up to 2,000,000 was a QNR, N is almost certainly a perfect square!
+  if (proving_bases.empty() || jacobi(static_cast<int64_t>(proving_bases[0]), e.n) != -1) {
+    if (cp::bits(e.n) <= 262144) {
+      Z rt = sqrt(e.n);
+      if (cp::fast_sqr(rt) == e.n) {
+        out.composite = true;
+        out.composite_reason = "perfect square factor=0x" + hex(rt);
+        return out;
+      }
+    }
+  }
+
+  const Z nm1 = e.n - 1;
   unsigned tested_rounds = 0;
   for (unsigned base : proving_bases) {
     if (pending.empty())
       break;
     bool needs2 = false;
-    for (const auto &f : pending)
-      if (f.q == 2)
+    size_t idx2 = pending.size();
+    for (size_t j = 0; j < pending.size(); ++j)
+      if (pending[j].q == 2) {
         needs2 = true;
-    if (needs2 && jacobi(base, e.n) != -1) {
+        idx2 = j;
+      }
+    const bool base_is_qnr = (jacobi(static_cast<int64_t>(base), e.n) == -1);
+    if (needs2 && !base_is_qnr) {
       if (!e.o.quiet)
         std::cerr << "skip base=" << base << ": Jacobi != -1 for pending q=2\n";
       continue;
@@ -366,59 +429,64 @@ static Result pocklington(Engine &e, const cp::Side &s) {
     if (!e.o.quiet)
       std::cerr << "Pocklington base=" << base
                 << ", pending factors=" << pending.size()
-                << ", certified bits=" << cp::bits(certified)
+                << ", certified bits=" << cp::bits(out.certified)
                 << "; shared exponent tree\n";
-    std::vector<Z> products(4 * pending.size()), leaves(pending.size());
-    std::function<void(size_t, size_t, size_t)> build = [&](size_t i, size_t l,
-                                                            size_t h) {
-      if (h - l == 1) {
-        products[i] = pending[l].q;
+
+    std::vector<HNode> hnodes;
+    const int hroot = build_huffman_product_tree(pending, hnodes);
+    Z root_exp, rem_chk;
+    cp::fast_divmod(nm1, hnodes[hroot].prod, root_exp, rem_chk);
+    if (rem_chk != 0)
+      throw std::runtime_error("proof factor product does not divide N-1");
+
+    Z root_val = e.power(base, root_exp, "Pocklington root");
+    std::vector<Z> leaves(pending.size());
+    std::function<void(int, const Z &)> descend = [&](int u, const Z &x) {
+      const HNode &nd = hnodes[u];
+      if (nd.leaf_idx >= 0) {
+        leaves[static_cast<size_t>(nd.leaf_idx)] = x;
         return;
       }
-      size_t m = (l + h) / 2;
-      build(2 * i, l, m);
-      build(2 * i + 1, m, h);
-      products[i] = cp::fast_mul(products[2 * i], products[2 * i + 1]);
+      Z next_l = e.power(x, hnodes[nd.right].prod, "Pocklington branch");
+      descend(nd.left, next_l);
+      Z next_r = e.power(x, hnodes[nd.left].prod, "Pocklington branch");
+      descend(nd.right, next_r);
     };
-    build(1, 0, pending.size());
-    Z nm1 = e.n - 1;
-    if (nm1 % products[1] != 0)
-      throw std::runtime_error("proof factor product does not divide N-1");
-    Z root = e.power(base, nm1 / products[1], "Pocklington root");
-    std::function<void(size_t, size_t, size_t, const Z &)> descend =
-        [&](size_t i, size_t l, size_t h, const Z &x) {
-          if (h - l == 1) {
-            leaves[l] = x;
-            return;
-          }
-          size_t m = (l + h) / 2;
-          Z next = e.power(x, products[2 * i + 1], "Pocklington branch");
-          descend(2 * i, l, m, next);
-          next = e.power(x, products[2 * i], "Pocklington branch");
-          descend(2 * i + 1, m, h, next);
-        };
-    descend(1, 0, pending.size(), root);
-    // A leaf x=a^((N-1)/q) also supplies the full Fermat check x^q.
-    size_t cheapest = 0;
-    for (size_t j = 1; j < pending.size(); ++j)
-      if (pending[j].q < pending[cheapest].q)
-        cheapest = j;
-    if (leaves[cheapest] != 1 && e.power(leaves[cheapest], pending[cheapest].q,
-                                         "Pocklington Fermat check") != 1) {
-      r.status = "COMPOSITE";
-      r.evidence.push_back("Fermat witness=" + std::to_string(base));
-      return r;
+    descend(hroot, root_val);
+
+    // Euler criterion shortcut when q=2 & jacobi(base, N) == -1:
+    // For prime N, a^((N-1)/2) MUST equal N-1 (0 squarings for Fermat check + instant Carmichael reject!)
+    if (needs2) {
+      if (leaves[idx2] != nm1) {
+        out.composite = true;
+        out.composite_reason = "Fermat/Euler witness=" + std::to_string(base);
+        return out;
+      }
+    } else {
+      size_t cheapest = 0;
+      for (size_t j = 1; j < pending.size(); ++j)
+        if (pending[j].q < pending[cheapest].q)
+          cheapest = j;
+      if (leaves[cheapest] != 1 &&
+          e.power(leaves[cheapest], pending[cheapest].q,
+                  "Pocklington Fermat check") != 1) {
+        out.composite = true;
+        out.composite_reason = "Fermat witness=" + std::to_string(base);
+        return out;
+      }
     }
+
     std::vector<Z> diffs(pending.size());
     for (size_t j = 0; j < pending.size(); ++j)
-      diffs[j] = leaves[j] == 0 ? (e.n - 1) : (leaves[j] - 1);
+      diffs[j] = (leaves[j] == 0) ? nm1 : (leaves[j] - 1);
     std::vector<bool> ok_unit;
     Z bad_factor = 0;
     if (!batch_check_coprime(e, diffs, ok_unit, bad_factor)) {
-      r.status = "COMPOSITE";
-      r.evidence.push_back("nontrivial gcd");
-      return r;
+      out.composite = true;
+      out.composite_reason = "nontrivial gcd";
+      return out;
     }
+
     std::vector<cp::Factor> retry;
     for (size_t j = 0; j < pending.size(); ++j) {
       if (!ok_unit[j]) {
@@ -429,61 +497,77 @@ static Result pocklington(Engine &e, const cp::Side &s) {
                        "this factor\n";
         continue;
       }
-      certified = cp::fast_mul(certified, cp::powz(pending[j].q, pending[j].exponent));
-      conditional |= pending[j].assumed;
-      r.evidence.push_back("q=0x" + hex(pending[j].q) +
-                           " exponent=" + std::to_string(pending[j].exponent) +
-                           " a=" + std::to_string(base));
-      if (cp::fast_mul(certified, certified) > e.n) {
-        r.status = conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
-        return r;
-      }
+      if (pending[j].q == 2)
+        out.certified <<= pending[j].exponent;
+      else
+        out.certified =
+            cp::fast_mul(out.certified, cp::powz(pending[j].q, pending[j].exponent));
+      out.conditional |= pending[j].assumed;
+      out.evidence.push_back("q=0x" + hex(pending[j].q) +
+                             " exponent=" + std::to_string(pending[j].exponent) +
+                             " a=" + std::to_string(base));
+      if (stop_when_sq_gt_n && fast_bigmul::sq_gt(out.certified, e.n))
+        return out;
     }
     pending = std::move(retry);
   }
-  return r;
+  return out;
 }
-static Result morrison(Engine &e, const cp::Side &s) {
-  Result r{"UNPROVEN", "Morrison N+1 (shared Lucas tree)", {}};
-  if ((s.F - 1) * (s.F - 1) <= e.n) {
-    r.evidence.push_back("insufficient proven factorization: (F-1)^2 <= N");
+
+static Result pocklington(Engine &e, const cp::Side &s) {
+  Result r{"UNPROVEN", "Pocklington N-1 (shared exponent tree)", {}};
+  if (!fast_bigmul::sq_gt(s.F, e.n)) {
+    r.evidence.push_back("insufficient usable factorization: F^2 <= N");
     return r;
   }
-  // Include a factor reserve: certify any successful subset from this one
-  // sequence, rather than rerunning the large root when a small q fails.
-  // Select minimal proven factor subset with F > sqrt(N) plus a modest 64-bit reserve
-  // (avoids 2x factor bloat from F^4 > N^3 AND eliminates O(B^2) Boost squaring inside the loop!)
-  const uint64_t need_bits = (static_cast<uint64_t>(cp::bits(e.n)) + 1) / 2 + 64;
-  cp::Side selected = s;
-  selected.F = 1;
-  selected.factors.clear();
-  auto candidates = s.factors;
-  std::sort(candidates.begin(), candidates.end(), [](const cp::Factor &a,
-                                                    const cp::Factor &b) {
-    return uint64_t(cp::bits(a.q)) * a.exponent >
-           uint64_t(cp::bits(b.q)) * b.exponent;
-  });
-  uint64_t acc_bits = 0;
-  for (const auto &f : candidates)
-    if (f.proven || f.assumed) {
-      selected.factors.push_back(f);
-      Z qpow = cp::powz(f.q, f.exponent);
-      selected.F = cp::fast_mul(selected.F, qpow);
-      acc_bits = cp::bits(selected.F);
-      if (acc_bits >= need_bits) {
-        Z fm1 = selected.F - 1;
-        if (cp::fast_mul(fm1, fm1) > e.n) break;
-      }
-    }
-  std::vector<cp::Factor> pending;
-  for (const auto &f : selected.factors)
-    if (f.proven || f.assumed)
-      pending.push_back(f);
-  if (pending.empty())
+  const auto selected = cp::proof_subset(s, e.n, -1);
+  auto sc = run_pocklington_core(e, s, selected.factors, true);
+  if (sc.composite) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back(sc.composite_reason);
     return r;
+  }
+  r.evidence = std::move(sc.evidence);
+  if (fast_bigmul::sq_gt(sc.certified, e.n)) {
+    r.status = sc.conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
+  }
+  return r;
+}
+
+// Reusable Morrison N+1 core using Pure 2.0-mont/bit V-ladder + 1.0-mont/bit TZ doubling + leaf W_j equivalence!
+// Emits standard Morrison (P, Q) certificates 100% compatible with independent GMP lucasu_mod verification!
+static SideCert run_morrison_core(Engine &e, const std::vector<cp::Factor> &pending,
+                                  const std::function<bool(const Z &)> &is_enough,
+                                  int &out_P, int &out_Q, unsigned &out_rounds) {
+  SideCert out;
+  out_P = 0; out_Q = 0; out_rounds = 0;
+  if (pending.empty())
+    return out;
   bool needs2 = false;
   for (const auto &f : pending)
-    needs2 |= f.q == 2;
+    needs2 |= (f.q == 2);
+
+  const unsigned n_mod4 = static_cast<unsigned>(e.n.backend().limbs()[0] & 3u);
+  const Z np1 = e.n + 1;
+
+  // Hoist Huffman tree & root exponent OUTSIDE the attempt loop!
+  std::vector<HNode> hnodes;
+  const int hroot = build_huffman_product_tree(pending, hnodes);
+  Z root_exp, rem_chk;
+  cp::fast_divmod(np1, hnodes[hroot].prod, root_exp, rem_chk);
+  if (rem_chk != 0)
+    throw std::runtime_error("proof factor product does not divide N+1");
+
+  size_t cheapest_all = 0;
+  for (size_t j = 1; j < pending.size(); ++j)
+    if (pending[j].q < pending[cheapest_all].q)
+      cheapest_all = j;
+
+  // Single-factor q=2 Riesel/Mersenne fast path when N == 3 mod 4:
+  // With Q = -1, V_{(N+1)/2}(P, -1) == 0 (mod N) runs at 1.00 mont/bit on all trailing zeros,
+  // and V^2 - D*U^2 = 4*Q^x = 4 proves BOTH U_{N+1} == 0 AND gcd(U_{(N+1)/2}, N) == 1!
+  const bool riesel_single2 = (pending.size() == 1 && pending[0].q == 2 && n_mod4 == 3);
+
   unsigned tested_rounds = 0;
   auto search_start = Clock::now();
   for (int attempt = 0; attempt < 1000000; ++attempt) {
@@ -491,109 +575,148 @@ static Result morrison(Engine &e, const cp::Side &s) {
       throw std::runtime_error("interrupted; no result claimed");
     if (tested_rounds >= 64 || seconds(search_start) > 10.0)
       break;
-    int P, Q;
-    Z D;
-    if ((e.n & 3) == 3) {
-      P = attempt + 1;
-      Q = -1;
-      D = Z(P) * P + 4;
+    if (attempt == 64 && tested_rounds == 0 && cp::bits(e.n) <= 262144) {
+      Z rt = sqrt(e.n);
+      if (cp::fast_sqr(rt) == e.n) {
+        out.composite = true;
+        out.composite_reason = "perfect square factor=0x" + hex(rt);
+        return out;
+      }
+    }
+    int64_t P64, Q64, D64;
+    if (n_mod4 == 3) {
+      P64 = attempt + 1;
+      Q64 = -1;
+      D64 = P64 * P64 + 4;
     } else if (!needs2 && attempt < 1000) {
-      P = attempt + 3;
-      Q = 1;
-      D = Z(P) * P - 4;
+      P64 = attempt + 3;
+      Q64 = 1;
+      D64 = P64 * P64 - 4;
     } else {
-      int k = (!needs2) ? (attempt - 1000) : attempt;
-      P = 1;
-      int d = (5 + 2 * k) * (k % 2 ? -1 : 1);
-      Q = (1 - d) / 4;
-      D = d;
+      int64_t k = (!needs2) ? (attempt - 1000) : attempt;
+      P64 = 1;
+      D64 = (5 + 2 * k) * (k % 2 ? -1 : 1);
+      Q64 = (1 - D64) / 4;
     }
-    Z g = cp::gcd(Z(2) * Q * D, e.n);
-    if (g > 1 && g < e.n) {
-      r.status = "COMPOSITE";
-      r.evidence.push_back("nontrivial discriminant gcd");
-      return r;
-    }
-    if (g != 1 || (needs2 && jacobi(Z(Q), e.n) != -1) ||
-        jacobi(D, e.n) != -1)
-      continue;
+    const int64_t P = P64, Q = Q64, D = D64;
+    // Ultra-fast zero-copy gcd & Jacobi screening (no 512KB big-int copies!)
+    auto check_small_gcd = [&](int64_t v) -> uint64_t {
+      uint64_t uv = (v < 0) ? static_cast<uint64_t>(-v) : static_cast<uint64_t>(v);
+      if (uv <= 1ull) return 1ull;
+      return fast_bigmul::gcd_u64(fast_bigmul::mod_u64_abs(e.n, uv), uv);
+    };
+    uint64_t gq = check_small_gcd(Q);
+    if (gq > 1ull && Z(gq) < e.n) { out.composite = true; out.composite_reason = "nontrivial discriminant gcd"; return out; }
+    uint64_t gd = check_small_gcd(D);
+    if (gd > 1ull && Z(gd) < e.n) { out.composite = true; out.composite_reason = "nontrivial discriminant gcd"; return out; }
+    if (gq != 1ull || gd != 1ull) continue;
+    if (needs2 && jacobi(Q, e.n) != -1) continue;
+    if (jacobi(D, e.n) != -1) continue;
+
     ++tested_rounds;
     if (!e.o.quiet)
       std::cerr << "Morrison round=" << tested_rounds << " P=" << P
                 << " Q=" << Q << " D=" << D
                 << ", selected factors=" << pending.size()
-                << "; shared Lucas tree\n";
+                << "; shared Lucas V-tree\n";
     auto proof_start = Clock::now();
 
-    // Build a product tree over the distinct selected prime divisors.  A
-    // Lucas pair at index (N+1)/product(root) can be lifted down the tree:
-    // multiplying an index by the sibling product reaches each leaf index
-    // (N+1)/q.  This replaces one full Lucas exponentiation per q.
-    std::vector<Z> products(4 * pending.size());
-    std::vector<LucasPair> leaves(pending.size());
-    std::function<void(size_t, size_t, size_t)> build =
-        [&](size_t i, size_t l, size_t h) {
-          if (h - l == 1) {
-            products[i] = pending[l].q;
-            return;
-          }
-          size_t m = (l + h) / 2;
-          build(2 * i, l, m);
-          build(2 * i + 1, m, h);
-          products[i] = cp::fast_mul(products[2 * i], products[2 * i + 1]);
-        };
-    build(1, 0, pending.size());
-    Z np1 = e.n + 1;
-    if (np1 % products[1] != 0)
-      throw std::runtime_error("proof factor product does not divide N+1");
+    if (riesel_single2) {
+      // Single factor q = 2, N == 3 mod 4, Q = -1 -> pure 1.0-mont/bit V_{(N+1)/2}(P, -1)!
+      auto vr = lucas_v_power(e, Z(P), Z(Q), root_exp, false, "Morrison V_(N+1)/2");
+      search_start += Clock::now() - proof_start;
+      if (vr.v0 != 0) {
+        out.composite = true;
+        out.composite_reason = "Lucas V_((N+1)/2) != 0; P=" + std::to_string(P) + " Q=" + std::to_string(Q);
+        return out;
+      }
+      out.certified = Z(1) << pending[0].exponent;
+      out.conditional = pending[0].assumed;
+      out.evidence.clear();
+      out.evidence.push_back("q=0x" + hex(pending[0].q) +
+                             " exponent=" + std::to_string(pending[0].exponent) +
+                             " P=" + std::to_string(P) +
+                             " Q=" + std::to_string(Q));
+      out_P = static_cast<int>(P); out_Q = static_cast<int>(Q); out_rounds = tested_rounds;
+      return out;
+    }
 
-    LucasPair one = lucas_index_one(P, Q);
-    LucasPair root = lucas_pair_power(
-        e, one, np1 / products[1], D, "Morrison root");
+    // General Morrison shared V-tree (2.0 mont/bit everywhere + 1.0 mont/bit on root trailing zeros!):
+    // At root x = (N+1)/prod(q_j):
+    //   - If pending.size() == 1: root IS the sole leaf, compute (V_x, V_{x+1}) -> W_0 = 2*V_{x+1} - P*V_x == D*U_x.
+    //   - If pending.size() > 1: root is internal, compute V_x only (1.0 mont/bit on all trailing zeros of x!).
+    const bool root_is_leaf = (hnodes[hroot].leaf_idx >= 0);
+    auto v_root = lucas_v_power(e, Z(P), Z(Q), root_exp, root_is_leaf, "Morrison root");
 
-    std::function<void(size_t, size_t, size_t, const LucasPair &)> descend =
-        [&](size_t i, size_t l, size_t h, const LucasPair &x) {
-          if (h - l == 1) {
-            leaves[l] = x;
-            return;
-          }
-          size_t m = (l + h) / 2;
-          LucasPair next = lucas_pair_power(
-              e, x, products[2 * i + 1], D, "Morrison branch");
-          descend(2 * i, l, m, next);
-          next = lucas_pair_power(e, x, products[2 * i], D,
-                                  "Morrison branch");
-          descend(2 * i + 1, m, h, next);
-        };
-    descend(1, 0, pending.size(), root);
-    size_t cheapest = 0;
-    for (size_t j = 1; j < pending.size(); ++j)
-      if (pending[j].q < pending[cheapest].q)
-        cheapest = j;
-    // A leaf is Pair((N+1)/q); lifting by q supplies the full
-    // U_(N+1) condition without scanning a second full-size exponent.
-    LucasPair full = lucas_pair_power(e, leaves[cheapest], pending[cheapest].q,
-                                      D, "Morrison full check");
-    if (full.u != 0) {
-      r.status = "COMPOSITE";
-      r.evidence.push_back("Lucas U_(N+1) != 0; P=" + std::to_string(P) +
-                           " Q=" + std::to_string(Q));
-      return r;
+    struct LeafV { Z v, qpow, w; };
+    std::vector<LeafV> leaves(pending.size());
+    if (root_is_leaf) {
+      Z w = cp::mod(2 * v_root.v1 - e.multiply(Z(P), v_root.v0), e.n);
+      leaves[0] = {v_root.v0, v_root.q, w};
+    } else {
+      std::function<void(int, const Z &, const Z &)> descend =
+          [&](int u, const Z &vx, const Z &qx) {
+            const HNode &nd = hnodes[u];
+            // Step to left child by right-sibling product
+            const bool l_leaf = (hnodes[nd.left].leaf_idx >= 0);
+            auto vl = lucas_v_power(e, vx, qx, hnodes[nd.right].prod, l_leaf, "Morrison branch");
+            if (l_leaf) {
+              // W_j = 2*V_{(k+1)x} - V_x*V_{kx} == D * U_x * U_{(N+1)/q_j} (mod N)!
+              Z w = cp::mod(2 * vl.v1 - e.multiply(vx, vl.v0), e.n);
+              leaves[static_cast<size_t>(hnodes[nd.left].leaf_idx)] = {vl.v0, vl.q, w};
+            } else {
+              descend(nd.left, vl.v0, vl.q);
+            }
+            // Step to right child by left-sibling product
+            const bool r_leaf = (hnodes[nd.right].leaf_idx >= 0);
+            auto vr = lucas_v_power(e, vx, qx, hnodes[nd.left].prod, r_leaf, "Morrison branch");
+            if (r_leaf) {
+              Z w = cp::mod(2 * vr.v1 - e.multiply(vx, vr.v0), e.n);
+              leaves[static_cast<size_t>(hnodes[nd.right].leaf_idx)] = {vr.v0, vr.q, w};
+            } else {
+              descend(nd.right, vr.v0, vr.q);
+            }
+          };
+      descend(hroot, v_root.v0, v_root.q);
+    }
+
+    // [OPT-LANDMINE-3 MANDATORY SOUNDNESS INVARIANT]:
+    // Check batch_check_coprime on ALL W_j FIRST, then lift W_full from cheapest UNIT leaf c!
+    // Because ok_unit[c] == true guarantees gcd(D * U_{(N+1)/q_c}, N) == 1,
+    // W_full == 0 (mod N) is 100% MATHEMATICALLY EQUIVALENT to U_{N+1} == 0 (mod N)!
+    std::vector<Z> leaf_w(pending.size());
+    for (size_t j = 0; j < pending.size(); ++j)
+      leaf_w[j] = leaves[j].w;
+    std::vector<bool> ok_unit;
+    Z bad_factor = 0;
+    if (!batch_check_coprime(e, leaf_w, ok_unit, bad_factor)) {
+      out.composite = true;
+      out.composite_reason = "nontrivial Lucas gcd";
+      return out;
+    }
+
+    size_t full_idx = cheapest_all;
+    bool have_unit = false;
+    for (size_t j = 0; j < pending.size(); ++j) {
+      if (ok_unit[j]) {
+        if (!have_unit || pending[j].q < pending[full_idx].q) {
+          full_idx = j;
+          have_unit = true;
+        }
+      }
+    }
+    auto vfull = lucas_v_power(e, leaves[full_idx].v, leaves[full_idx].qpow,
+                               pending[full_idx].q, true, "Morrison full check");
+    Z w_full = cp::mod(2 * vfull.v1 - e.multiply(leaves[full_idx].v, vfull.v0), e.n);
+    if (w_full != 0) {
+      out.composite = true;
+      out.composite_reason = "Lucas U_(N+1) != 0; P=" + std::to_string(P) + " Q=" + std::to_string(Q);
+      return out;
     }
 
     Z certified = 1;
     bool conditional = false;
     std::vector<cp::Factor> certified_factors;
-    std::vector<Z> leaf_u(pending.size());
-    for (size_t j = 0; j < pending.size(); ++j)
-      leaf_u[j] = leaves[j].u;
-    std::vector<bool> ok_unit;
-    Z bad_factor = 0;
-    if (!batch_check_coprime(e, leaf_u, ok_unit, bad_factor)) {
-      r.status = "COMPOSITE";
-      r.evidence.push_back("nontrivial Lucas gcd");
-      return r;
-    }
     for (size_t j = 0; j < pending.size(); ++j) {
       if (!ok_unit[j]) {
         if (!e.o.quiet)
@@ -601,31 +724,183 @@ static Result morrison(Engine &e, const cp::Side &s) {
                     << ": Lucas residue=0 in current sequence\n";
         continue;
       }
-      certified = cp::fast_mul(certified, cp::powz(pending[j].q, pending[j].exponent));
+      if (pending[j].q == 2)
+        certified <<= pending[j].exponent;
+      else
+        certified = cp::fast_mul(certified, cp::powz(pending[j].q, pending[j].exponent));
+      conditional |= pending[j].assumed;
       certified_factors.push_back(pending[j]);
-      if (cp::fast_mul(certified - 1, certified - 1) > e.n)
+      if (is_enough(certified))
         break;
     }
     search_start += Clock::now() - proof_start;
-    if ((certified - 1) * (certified - 1) > e.n) {
-      r.status = "PRIME";
+    if (have_unit && is_enough(certified)) {
+      out.certified = certified;
+      out.conditional = conditional;
+      out.evidence.clear();
       for (const auto &f : certified_factors) {
-        conditional |= f.assumed;
-        r.evidence.push_back("q=0x" + hex(f.q) +
-                             " exponent=" + std::to_string(f.exponent) +
-                             " P=" + std::to_string(P) +
-                             " Q=" + std::to_string(Q));
+        out.evidence.push_back("q=0x" + hex(f.q) +
+                               " exponent=" + std::to_string(f.exponent) +
+                               " P=" + std::to_string(P) +
+                               " Q=" + std::to_string(Q));
       }
-      if (conditional)
-        r.status = "PRIME_ASSUMING_HELPERS";
-      r.evidence.push_back("U_(N+1)=0; certified same-sequence factor gcds=1; (F-1)^2>N; rounds=" + std::to_string(tested_rounds));
-      return r;
+      out_P = static_cast<int>(P); out_Q = static_cast<int>(Q); out_rounds = tested_rounds;
+      return out;
     }
+  }
+  return out;
+}
+
+static Result morrison(Engine &e, const cp::Side &s) {
+  Result r{"UNPROVEN", "Morrison N+1 (shared Lucas tree)", {}};
+  if (!fast_bigmul::sq_gt(s.F - 1, e.n)) {
+    r.evidence.push_back("insufficient proven factorization: (F-1)^2 <= N");
+    return r;
+  }
+  // Select minimal proven factor subset with (F-1)^2 > N plus an adaptive statistical reserve
+  // (mu + 2.5*sigma of expected bit loss from small prime failures 1/q_i, excluding deterministic q=2
+  // when N == 3 mod 4 & Q == -1). Gives 0 bloat for large primes and >99% 1-round completion for factorials!
+  const unsigned n_mod4 = static_cast<unsigned>(e.n.backend().limbs()[0] & 3u);
+  const uint64_t half_bits = (static_cast<uint64_t>(cp::bits(e.n)) + 1) / 2;
+  auto candidates = s.factors;
+  std::sort(candidates.begin(), candidates.end(), [n_mod4](const cp::Factor &a,
+                                                           const cp::Factor &b) {
+    if (n_mod4 == 1 && (a.q == 2) != (b.q == 2))
+      return (b.q == 2); // put q=2 LAST when N == 1 mod 4!
+    return cp::factor_weight_bits(a) > cp::factor_weight_bits(b);
+  });
+  std::vector<cp::Factor> pending;
+  Z accF = 1;
+  bool reached_min = false;
+  double loss_mu = 0.0, loss_var = 0.0;
+  uint64_t need_bits = half_bits + 64;
+  for (const auto &f : candidates) {
+    if (!(f.proven || f.assumed))
+      continue;
+    if (n_mod4 == 1 && f.q == 2 && reached_min)
+      break; // never pull q=2 into reserve when odd factors already exceed sqrt(N)!
+    pending.push_back(f);
+    const double w = cp::factor_weight_bits(f);
+    // q=2 has 0% failure prob when N==3 mod 4 (Q=-1) and small odd primes fail w.p. ~1/q
+    if (!(n_mod4 == 3 && f.q == 2) && cp::bits(f.q) <= 30) {
+      const double p_fail = 1.0 / static_cast<double>(f.q.convert_to<uint64_t>());
+      loss_mu += w * p_fail;
+      loss_var += w * w * p_fail * (1.0 - p_fail);
+    }
+    if (f.q == 2)
+      accF <<= f.exponent;
+    else
+      accF = cp::fast_mul(accF, cp::powz(f.q, f.exponent));
+    if (!reached_min && fast_bigmul::sq_gt(accF - 1, e.n)) {
+      reached_min = true;
+      const uint64_t stat_res = static_cast<uint64_t>(std::ceil(loss_mu + 2.5 * std::sqrt(loss_var)));
+      const uint64_t cap_res = std::max<uint64_t>(64ull, half_bits / 2ull);
+      need_bits = half_bits + std::max<uint64_t>(64ull, std::min(stat_res, cap_res));
+    }
+    if (reached_min && cp::bits(accF) >= need_bits)
+      break;
+  }
+  int P = 0, Q = 0;
+  unsigned rounds = 0;
+  auto sc = run_morrison_core(
+      e, pending, [&](const Z &c) { return fast_bigmul::sq_gt(c - 1, e.n); }, P, Q, rounds);
+  if (sc.composite) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back(sc.composite_reason);
+    return r;
+  }
+  if (fast_bigmul::sq_gt(sc.certified - 1, e.n)) {
+    r.status = sc.conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
+    r.evidence = std::move(sc.evidence);
+    r.evidence.push_back("U_(N+1)=0; certified same-sequence factor gcds=1; (F-1)^2>N; rounds=" +
+                         std::to_string(rounds));
   }
   return r;
 }
+
+// Brillhart-Lehmer-Selfridge (BLS) Combined N-1 & N+1 Proof:
+//   Certifies F1 | N-1 (Pocklington) and F2 | N+1 (same-sequence Morrison),
+//   forms M = lcm(F1, F2) = F1 * F2 / gcd(F1, F2), requires M^2 > N,
+//   AND checks mandatory r = N % M divisibility (catches N = 589 = 19*31 trap!).
+static Result bls_combined(Engine &e, const cp::Side &s_minus, const cp::Side &s_plus) {
+  Result r{"UNPROVEN", "BLS combined N-1/N+1", {}};
+  if (!cp::bls_combined_sufficient(s_minus.F, s_plus.F, e.n)) {
+    r.evidence.push_back("insufficient combined factorization: lcm(F1,F2)^2 <= N");
+    return r;
+  }
+  // Collect usable factors from both sides sorted by descending bit weight
+  std::vector<cp::Factor> f1, f2;
+  for (const auto &f : s_minus.factors) if (f.proven || f.assumed) f1.push_back(f);
+  for (const auto &f : s_plus.factors)  if (f.proven || f.assumed) f2.push_back(f);
+  std::sort(f1.begin(), f1.end(), [](const cp::Factor &a, const cp::Factor &b) {
+    return cp::factor_weight_bits(a) > cp::factor_weight_bits(b);
+  });
+  const unsigned n_mod4 = static_cast<unsigned>(e.n.backend().limbs()[0] & 3u);
+  std::sort(f2.begin(), f2.end(), [n_mod4](const cp::Factor &a, const cp::Factor &b) {
+    if (n_mod4 == 1 && (a.q == 2) != (b.q == 2)) return (b.q == 2);
+    return cp::factor_weight_bits(a) > cp::factor_weight_bits(b);
+  });
+
+  // Run Pocklington on N-1 usable factors first
+  auto c1 = run_pocklington_core(e, s_minus, f1, true);
+  if (c1.composite) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back(c1.composite_reason);
+    return r;
+  }
+  if (fast_bigmul::sq_gt(c1.certified, e.n)) {
+    r.status = c1.conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
+    r.evidence = std::move(c1.evidence);
+    return r;
+  }
+
+  // Run Morrison on N+1 usable factors until M = lcm(c1.certified, c2.certified) has M^2 > N
+  int P = 0, Q = 0;
+  unsigned rounds = 0;
+  auto c2 = run_morrison_core(
+      e, f2, [&](const Z &f2_cert) { return cp::bls_combined_sufficient(c1.certified, f2_cert, e.n); },
+      P, Q, rounds);
+  if (c2.composite) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back(c2.composite_reason);
+    return r;
+  }
+  if (!cp::bls_combined_sufficient(c1.certified, c2.certified, e.n))
+    return r;
+
+  const bool both_even = ((c1.certified & 1) == 0) && ((c2.certified & 1) == 0);
+  Z M = both_even ? cp::fast_mul(c1.certified >> 1, c2.certified)
+                  : cp::fast_mul(c1.certified, c2.certified);
+  if (!fast_bigmul::sq_gt(M, e.n))
+    return r;
+
+  // MANDATORY BLS soundness check: every prime p | N satisfies p == 1 (mod M) or p == N (mod M).
+  // Since M > sqrt(N), the ONLY possible factor < M is r_rem = N mod M (or a divisor of gcd(r_rem, N))!
+  Z q_tmp, rem;
+  cp::fast_divmod(e.n, M, q_tmp, rem);
+  if (rem == 0) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back("BLS M divides N");
+    return r;
+  }
+  if (rem > 1 && rem < e.n) {
+    Z g = cp::gcd(rem, e.n);
+    if (g > 1 && g < e.n) {
+      r.status = "COMPOSITE";
+      r.evidence.push_back("BLS remainder factor=0x" + hex(g));
+      return r;
+    }
+  }
+  r.status = (c1.conditional || c2.conditional) ? "PRIME_ASSUMING_HELPERS" : "PRIME";
+  r.evidence.insert(r.evidence.end(), c1.evidence.begin(), c1.evidence.end());
+  r.evidence.insert(r.evidence.end(), c2.evidence.begin(), c2.evidence.end());
+  r.evidence.push_back("BLS lcm(F1,F2)^2>N; r=N%M coprime; P=" + std::to_string(P) +
+                       " Q=" + std::to_string(Q));
+  return r;
+}
+
 static bool mr(Engine &e, uint64_t base, std::vector<std::string> &ev) {
-  Z a = base % e.n;
+  Z a = cp::mod(Z(base), e.n);
   if (a == 0)
     return true;
   Z d = e.n - 1;
@@ -636,11 +911,15 @@ static bool mr(Engine &e, uint64_t base, std::vector<std::string> &ev) {
                hex(x & ((Z(1) << 64) - 1)));
   if (x == 1 || x == e.n - 1)
     return true;
+  if (e.gpu && !e.o.verify) {
+    int res = e.gpu->mr_square_chain(x, s, []() { return stopped != 0; });
+    if (res < 0)
+      throw std::runtime_error("interrupted; no result claimed");
+    return res == 1;
+  }
+  // CPU path or --verify path ([BUG-2 FIX]: uses e.multiply() so --verify & SIGINT are honored!)
   for (unsigned r = 1; r < s; ++r) {
-    if (e.gpu)
-      x = e.gpu->multiply(x, x);
-    else
-      x = (x * x) % e.n;
+    x = e.multiply(x, x);
     if (x == e.n - 1)
       return true;
     if (x == 1)
@@ -648,6 +927,7 @@ static bool mr(Engine &e, uint64_t base, std::vector<std::string> &ev) {
   }
   return false;
 }
+
 static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
   const Z &n = t->v;
   Result out;
@@ -656,30 +936,37 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     out.status = "NOT_PRIME";
     return out;
   }
-  for (unsigned p = 2; p <= 997; ++p) {
-    bool prime = true;
-    for (unsigned j = 2; j * j <= p; ++j)
-      if (p % j == 0) {
-        prime = false;
-        break;
-      }
-    if (!prime)
+  if (n == 2) {
+    out.status = "PRIME";
+    return out;
+  }
+  if ((n & 1) == 0) {
+    out.status = "COMPOSITE";
+    out.evidence.push_back("factor=2");
+    return out;
+  }
+  // Fast zero-copy trial division up to 997
+  for (unsigned p : cp::small_primes()) {
+    if (p > 997)
+      break;
+    if (p == 2)
       continue;
     if (n == p) {
       out.status = "PRIME";
       return out;
     }
-    if (n % p == 0) {
+    if (fast_bigmul::mod_u64_abs(n, p) == 0ull) {
       out.status = "COMPOSITE";
       out.evidence.push_back("factor=" + std::to_string(p));
       return out;
     }
   }
+
   Engine e(n, o);
   if (o.mode == "fermat") {
     out.method = "Fermat";
     for (auto base : o.bases) {
-      Z a = base % n;
+      Z a = cp::mod(Z(base), n);
       if (a == 0)
         throw std::runtime_error("Fermat base must be nonzero modulo N");
       Z r = e.power(a, n - 1, "Fermat base " + std::to_string(base));
@@ -694,9 +981,10 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     return out;
   }
   if (o.mode == "auto" || o.mode == "prove" || o.mode == "proth" ||
-      o.mode == "pocklington" || o.mode == "morrison") {
+      o.mode == "pocklington" || o.mode == "morrison" || o.mode == "bls") {
+    const bool need_both = (o.mode == "morrison" || o.mode == "bls");
     auto plan = cp::analyze(t, o.hints, o.helpers, o.trust, o.budget_ms,
-                            o.prove_helpers);
+                            o.prove_helpers, need_both);
     std::string selected =
         (o.mode == "auto" || o.mode == "prove") ? plan.choice : o.mode;
     if (!o.quiet)
@@ -707,20 +995,20 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     unsigned s = boost::multiprecision::lsb(nm1);
     Z k = nm1 >> s;
     if (selected == "proth") {
-      if (k >= (Z(1) << s))
+      if (cp::bits(k) > s)
         return {"UNPROVEN", "Proth", {"N is not a Proth number"}};
       out.method = "Proth";
       for (unsigned a = 2; a < 256; ++a) {
-        Z g = cp::gcd(Z(a), n);
-        if (g > 1 && g < n) {
+        uint64_t g = fast_bigmul::gcd_u64(fast_bigmul::mod_u64_abs(n, a), a);
+        if (g > 1 && Z(g) < n) {
           out.status = "COMPOSITE";
-          out.evidence.push_back("factor=" + hex(g));
+          out.evidence.push_back("factor=" + hex(Z(g)));
           return out;
         }
-        if (jacobi(a, n) != -1)
+        if (jacobi(static_cast<int64_t>(a), n) != -1)
           continue;
         Z r = e.power(a, nm1 >> 1, "Proth base " + std::to_string(a));
-        out.status = r == nm1 ? "PRIME" : "COMPOSITE";
+        out.status = (r == nm1) ? "PRIME" : "COMPOSITE";
         out.evidence.push_back("Proth witness a=" + std::to_string(a));
         return out;
       }
@@ -740,9 +1028,9 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
           auto proof = test(f.structure, sub, depth + 1);
           if (proof.status == "PRIME" ||
               proof.status == "PRIME_ASSUMING_HELPERS") {
-            f.proven = proof.status == "PRIME";
+            f.proven = (proof.status == "PRIME");
             f.assumed = !f.proven;
-            side.F *= cp::powz(f.q, f.exponent);
+            side.F = cp::fast_mul(side.F, cp::powz(f.q, f.exponent));
             out.evidence.insert(out.evidence.end(), proof.evidence.begin(),
                                 proof.evidence.end());
           }
@@ -756,12 +1044,21 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
       if (r.status != "UNPROVEN" || o.mode == "pocklington")
         return r;
     }
-    if ((selected == "morrison" || selected == "recursive-morrison")) {
+    if (selected == "morrison" || selected == "recursive-morrison") {
       prove_factors(plan.plus);
       auto r = morrison(e, plan.plus);
       r.evidence.insert(r.evidence.begin(), out.evidence.begin(),
                         out.evidence.end());
       if (r.status != "UNPROVEN" || o.mode == "morrison")
+        return r;
+    }
+    if (selected == "bls") {
+      prove_factors(plan.minus);
+      prove_factors(plan.plus);
+      auto r = bls_combined(e, plan.minus, plan.plus);
+      r.evidence.insert(r.evidence.begin(), out.evidence.begin(),
+                        out.evidence.end());
+      if (r.status != "UNPROVEN" || o.mode == "bls")
         return r;
     }
   }
@@ -781,6 +1078,7 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     out.method = "deterministic Miller-Rabin uint64";
   return out;
 }
+
 static void selftest(const Options &o) {
   unsigned checked = 0;
   auto require = [&](bool b, const char *m) {
@@ -788,6 +1086,7 @@ static void selftest(const Options &o) {
       throw std::runtime_error(std::string("SELFTEST FAILED: ") + m);
     ++checked;
   };
+  // 1. Parser & fast decimal/hex checks
   std::vector<std::pair<std::string, Z>> valid = {
       {"2^3^2", 512},
       {"-2^2", -4},
@@ -799,6 +1098,7 @@ static void selftest(const Options &o) {
       {"pow(3,4)", 81},
       {"-7%3", 2},
       {"0x10+1", 17},
+      {"0x00000010+1", 17},
       {"0^0", 1},
       {"((2*((2*1)^2+1))^2+1)", 101}};
   for (auto &v : valid)
@@ -806,80 +1106,148 @@ static void selftest(const Options &o) {
   for (auto &s : {"2/3", "1/0", "2^(-1)", "2^^3", "(2+3", "2 3", "foo(1)", "0x",
                   "2**3", "5#x", "pow(2,3,4)", "1%-2"}) {
     bool bad = false;
-    try {
-      cp::Parser(s).parse();
-    } catch (...) {
-      bad = true;
-    }
+    try { cp::Parser(s).parse(); } catch (...) { bad = true; }
     require(bad, "malformed expression accepted");
   }
-  std::mt19937_64 rng(0x4350503031);
-  for (unsigned size :
-       {3,   16,  17,  31,  32,  33,   63,   64,   65,    127,  128,
-        129, 255, 256, 257, 521, 1024, 2048, 4096, 16384, 65536}) {
-    Z n = Z(1) << (size - 1);
-    for (unsigned i = 0; i < size; i += 64)
-      n |= Z(rng()) << i;
-    n &= (Z(1) << size) - 1;
-    n |= 1;
-    if (n < 3)
-      n = 3;
-    cp::CudaMod gpu(n, o.device);
-    for (unsigned j = 0; j < 5; ++j) {
-      Z a, b;
-      if (j == 0) {
-        a = n - 1;
-        b = n - 1;
-      } else if (j == 1) {
-        a = 0;
-        b = n - 1;
-      } else if (j == 2) {
-        a = 1;
-        b = n - 1;
-      } else {
-        a = 0;
-        b = 0;
-        for (unsigned i = 0; i < size; i += 64) {
-          a |= Z(rng()) << i;
-          b |= Z(rng()) << i;
-        }
-        a %= n;
-        b %= n;
-      }
-      require(gpu.multiply(a, b) == (a * b) % n, "CUDA modular multiplication");
-    }
-    Z a = rng();
-    Z exp = 257;
-    require(gpu.power(a, exp) == boost::multiprecision::powm(a, exp, n),
-            "CUDA modular power");
-    Z ref = cp::mod(a, n);
-    for (unsigned i = 0; i < 9; ++i)
-      ref = ref * ref % n;
-    require(gpu.squares(a, 9) == ref, "CUDA repeated square");
-    std::cerr << "selftest arithmetic bits=" << size << " OK\n";
+
+  // 2. Host fast_mul + divmod + O(D log^2 D) decimal parse on >3.04M bits (anti-O(N^2) gate!)
+  {
+    Z big_a = (Z(1) << 3100000) + 123456789;
+    Z big_b = (Z(1) << 3100000) + 987654321;
+    Z prod = cp::fast_mul(big_a, big_b);
+    Z q, rem;
+    cp::fast_divmod(prod, big_a, q, rem);
+    require(q == big_b && rem == 0, "host fast_mul/divmod >3.04M bits");
+    // Exact decimal roundtrip at 50k digits
+    std::string dec50k(50000, '9');
+    dec50k[0] = '1';
+    Z parsed = cp::Parser(dec50k).parse()->v;
+    require(parsed == cp::powz(Z(10), 49999) + (cp::powz(Z(10), 49999) - 1), "fast decimal parse 50k digits");
   }
+
+  // 3. CUDA arithmetic across 22 sizes (3..100000 bits, hitting tile512/1024/2048/4096, om=1/3/5, scale_a ~ 2^30-1!)
+  if (o.backend == "cuda") {
+    std::mt19937_64 rng(0x4350503031ULL);
+    for (unsigned size : {3u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u,
+                          128u, 129u, 255u, 256u, 257u, 521u, 1024u, 2048u,
+                          4096u, 16384u, 65536u, 100000u}) {
+      Z n = Z(1) << (size - 1);
+      for (unsigned i = 0; i < size; i += 64)
+        n |= Z(rng()) << i;
+      n &= (Z(1) << size) - 1;
+      n |= 1;
+      if (n < 3) n = 3;
+      cp::CudaMod gpu(n, o.device);
+      for (unsigned j = 0; j < 5; ++j) {
+        Z a, b;
+        if (j == 0) { a = n - 1; b = n - 1; }
+        else if (j == 1) { a = 0; b = n - 1; }
+        else if (j == 2) { a = 1; b = n - 1; }
+        else {
+          a = 0; b = 0;
+          for (unsigned i = 0; i < size; i += 64) { a |= Z(rng()) << i; b |= Z(rng()) << i; }
+          a %= n; b %= n;
+        }
+        require(gpu.multiply(a, b) == cp::mod(cp::fast_mul(a, b), n), "CUDA modular multiplication");
+      }
+      // Small-base max scale_a ~ 2^30-1 stress test (validates 1<<62 signed carry bias!)
+      Z big_small_base = (size >= 31) ? Z((1u << 30) - 3u) : Z(rng() % n);
+      Z exp_s = 131071; // exercises W=64 static graph!
+      if (size <= 4096) {
+        require(gpu.power(big_small_base, exp_s) == boost::multiprecision::powm(cp::mod(big_small_base, n), exp_s, n),
+                "CUDA W=64 large scale_a power");
+      }
+      Z a = rng();
+      Z exp = 257;
+      require(gpu.power(a, exp) == boost::multiprecision::powm(cp::mod(a, n), exp, n), "CUDA modular power");
+      Z ref = cp::mod(a, n);
+      for (unsigned i = 0; i < 9; ++i) ref = cp::mod(cp::fast_sqr(ref), n);
+      require(gpu.squares(a, 9) == ref, "CUDA repeated square");
+      // Lucas V-ladder check against CPU (Q=-1, Q=+1, general Q)
+      if (size <= 4096 && n > 15) {
+        for (auto pq : {std::pair<int, int>{3, -1}, {5, 1}, {1, -7}}) {
+          auto gv = gpu.lucas_v_power(Z(pq.first), Z(pq.second), Z(137), true);
+          auto cv = lucas_v_cpu(n, Z(pq.first), Z(pq.second), Z(137), true);
+          require(gv.v0 == cv.v0 && gv.v1 == cv.v1 && gv.q == cv.q, "CUDA lucas_v_power match");
+          auto gv_tz = gpu.lucas_v_power(Z(pq.first), Z(pq.second), Z(3 * 64), false);
+          auto cv_tz = lucas_v_cpu(n, Z(pq.first), Z(pq.second), Z(3 * 64), false);
+          require(gv_tz.v0 == cv_tz.v0 && gv_tz.q == cv_tz.q, "CUDA lucas_v_power TZ match");
+        }
+      }
+      if (!o.quiet)
+        std::cerr << "selftest arithmetic bits=" << size << " OK\n";
+    }
+
+    // 4. >10.48M-bit (nb_2m > 1024) multi-chunk carry resolver gate!
+    {
+      // 10,600,000 bits -> m >= 524,288, nb_2m >= 1025 > 1024 (exercises resolve_signed_block_cin + patch_signed_carry!)
+      Z n10m = (Z(1) << 10600000) - 1;
+      cp::CudaMod gpu10m(n10m, o.device);
+      require(gpu10m.multiply(n10m - 1, n10m - 1) == 1, "CUDA >10.48M-bit (N-1)^2 == 1");
+      require(gpu10m.power(Z(2), Z(17)) == (Z(1) << 17), "CUDA >10.48M-bit 2^17");
+      require(gpu10m.power(Z(3), Z(130)) == cp::powz(Z(3), 130), "CUDA >10.48M-bit W=64 3^130");
+      if (!o.quiet)
+        std::cerr << "selftest >10.48M-bit (nb_2m > 1024) multi-chunk carry gate OK\n";
+    }
+  }
+
+  // 5. Proof routes + adversarial composite & pseudoprime rejection tests!
   Options opts = o;
   opts.verify = true;
+  opts.quiet = true;
   opts.mode = "mr";
-  for (auto &s :
-       {"1009", "10007", "65537", "2147483647", "18446744073709551557"})
-    require(test(cp::Parser(s).parse(), opts).status == "PRIME",
-            "prime misclassified");
-  for (auto &s :
-       {"1009*1013", "3215031751", "3825123056546413051", "341550071728321"})
-    require(test(cp::Parser(s).parse(), opts).status == "COMPOSITE",
-            "pseudoprime misclassified");
+  for (auto &s : {"1009", "10007", "65537", "2147483647", "18446744073709551557"})
+    require(test(cp::Parser(s).parse(), opts).status == "PRIME", "MR prime misclassified");
+  for (auto &s : {"561", "1729", "41041", "1009*1013", "1009*1009", "3215031751",
+                  "3825123056546413051", "341550071728321"})
+    require(test(cp::Parser(s).parse(), opts).status == "COMPOSITE", "MR composite/Carmichael misclassified");
+  // Also test GPU-resident mr_square_chain directly (verify=false) on prime & composite with high s
+  if (o.backend == "cuda") {
+    Options mr_gpu = opts;
+    mr_gpu.verify = false;
+    mr_gpu.bases = {2, 3, 5};
+    require(test(cp::Parser("3*2^30+1").parse(), mr_gpu).status == "PRIME", "GPU MR high-s prime");
+    require(test(cp::Parser("5*2^127+1").parse(), mr_gpu).status == "PRP", "GPU MR 130-bit Proth PRP");
+    require(test(cp::Parser("7*2^122+1").parse(), mr_gpu).status == "COMPOSITE", "GPU MR high-s composite");
+  }
+
+  // Proth, Pocklington, Morrison (unit Q=-1, Q=+1, general Q, multi-factor tree), BLS combined + adversarial composites
   opts.mode = "prove";
-  require(test(cp::Parser("3*2^30+1").parse(), opts).status == "PRIME",
-          "Proth proof");
+  require(test(cp::Parser("3*2^30+1").parse(), opts).status == "PRIME", "Proth proof");
   opts.mode = "pocklington";
-  require(test(cp::Parser("2^31-1").parse(), opts).status == "PRIME",
-          "Pocklington proof");
+  require(test(cp::Parser("2^31-1").parse(), opts).status == "PRIME", "Pocklington proof 2^31-1");
+  require(test(cp::Parser("11!+1").parse(), opts).status == "PRIME", "Pocklington multi-factor 11!+1");
+  require(test(cp::Parser("1009*1013").parse(), opts).status == "COMPOSITE", "Pocklington rejects composite");
+  require(test(cp::Parser("1009*1009").parse(), opts).status == "COMPOSITE", "Pocklington rejects square");
+
   opts.mode = "morrison";
-  require(test(cp::Parser("2^31-1").parse(), opts).status == "PRIME",
-          "Morrison proof");
+  require(test(cp::Parser("2^31-1").parse(), opts).status == "PRIME", "Morrison Riesel/Mersenne Q=-1");
+  require(test(cp::Parser("1013").parse(), opts).status == "PRIME", "Morrison N=1 mod 4 general Q");
+  require(test(cp::Parser("1009").parse(), opts).status == "PRIME", "Morrison N=1 mod 4 Q=+1");
+  require(test(cp::Parser("357!/29-1").parse(), opts).status == "PRIME", "Morrison multi-factor tree 357!/29-1");
+  require(test(cp::Parser("1009*1013").parse(), opts).status == "COMPOSITE", "Morrison rejects pq");
+  require(test(cp::Parser("1009*1009").parse(), opts).status == "COMPOSITE", "Morrison rejects p^2");
+  require(test(cp::Parser("1009*1009*1019").parse(), opts).status == "COMPOSITE", "Morrison rejects p^2*r trap");
+
+  // BLS Combined N-1/N+1: prime AND adversarial composite N = 589 = 19*31 (and 1009*1013)!
+  {
+    Options bls_o = opts;
+    bls_o.mode = "bls";
+    require(test(cp::Parser("1009").parse(), bls_o).status == "PRIME", "BLS prime 1009");
+    require(test(cp::Parser("1013").parse(), bls_o).status == "PRIME", "BLS prime 1013");
+    // Direct BLS check on 589 (bypassing <=997 trial division via direct call!)
+    Z n589 = 589;
+    cp::Tree t589 = cp::Parser("589").parse();
+    auto p589 = cp::analyze(t589, {}, {}, false, 2000, false, true);
+    Engine e589(n589, bls_o);
+    auto r589 = bls_combined(e589, p589.minus, p589.plus);
+    require(r589.status == "COMPOSITE", "BLS MUST reject adversarial composite 589=19*31!");
+    require(test(cp::Parser("1009*1013").parse(), bls_o).status == "COMPOSITE", "BLS rejects 1009*1013");
+  }
+
   std::cout << "{\"self_test\":\"PASS\",\"checks\":" << checked << "}\n";
 }
+
 static void show_side(const cp::Side &s) {
   std::cout << "{\"value_bits\":" << cp::bits(s.value)
             << ",\"usable_factor_bits\":" << cp::bits(s.F)
@@ -904,6 +1272,25 @@ static void show_side(const cp::Side &s) {
   }
   std::cout << "]}";
 }
+
+static unsigned fast_decimal_digits(const Z &mag) {
+  if (mag < 10)
+    return 1u;
+  const unsigned bit = cp::bits(mag);
+  // Fast top-53-bit log10 estimate: exact in 99.99999999% of cases (<50 ns!)
+  const unsigned shift = (bit > 53u) ? (bit - 53u) : 0u;
+  const double top = static_cast<double>((mag >> shift).convert_to<uint64_t>());
+  const double log10_lo = std::log10(top) + static_cast<double>(shift) * 0.30102999566398119521;
+  const double log10_hi = std::log10(top + 1.0) + static_cast<double>(shift) * 0.30102999566398119521;
+  const unsigned d_lo = static_cast<unsigned>(std::floor(log10_lo)) + 1u;
+  const unsigned d_hi = static_cast<unsigned>(std::floor(log10_hi)) + 1u;
+  if (d_lo == d_hi)
+    return d_lo;
+  // Rare boundary near 10^k: verify with O(n log n) fast powz(10, d_lo)
+  Z boundary = cp::powz(Z(10), d_lo);
+  return (mag >= boundary) ? (d_lo + 1u) : d_lo;
+}
+
 static int run(const std::string &s, Options o) {
   auto start = Clock::now();
   o.started = start;
@@ -914,7 +1301,7 @@ static int run(const std::string &s, Options o) {
     if (t->v < 2)
       throw std::runtime_error("analysis requires N>=2");
     auto p = cp::analyze(t, o.hints, o.helpers, o.trust, o.budget_ms,
-                         o.prove_helpers);
+                         o.prove_helpers, true);
     std::cout << "{\"selected\":" << json(p.choice) << ",\"minus\":";
     show_side(p.minus);
     std::cout << ",\"plus\":";
@@ -923,23 +1310,14 @@ static int run(const std::string &s, Options o) {
     return 0;
   }
   if (o.eval) {
-    unsigned digits = bit ? unsigned((bit - 1) * 0.3010299956639812) + 1 : 1;
-    Z magnitude = t->v < 0 ? -t->v : t->v;
-    Z boundary = cp::powz(10, digits);
-    while (magnitude >= boundary) {
-      boundary *= 10;
-      ++digits;
-    }
-    while (digits > 1 && magnitude < boundary / 10) {
-      boundary /= 10;
-      --digits;
-    }
+    Z magnitude = t->v < 0 ? Z(-t->v) : t->v;
+    unsigned digits = fast_decimal_digits(magnitude);
     std::cout << "{\"bits\":" << bit << ",\"digits\":" << digits
               << ",\"parse_seconds\":" << parsing << ",\"low64_hex\":"
-              << json(hex((t->v < 0 ? -t->v : t->v) & ((Z(1) << 64) - 1)));
+              << json(hex(magnitude & ((Z(1) << 64) - 1)));
     if (o.print)
       std::cout << ",\"value_hex\":"
-                << json(t->v < 0 ? "-" + hex(-t->v) : hex(t->v));
+                << json(t->v < 0 ? "-" + hex(magnitude) : hex(magnitude));
     std::cout << "}\n";
     return 0;
   }
@@ -957,12 +1335,12 @@ static int run(const std::string &s, Options o) {
       x = e.gpu->squares(x, o.iterations);
     else
       for (unsigned i = 0; i < o.iterations; ++i)
-        x = x * x % t->v;
+        x = cp::mod(cp::fast_sqr(x), t->v);
     double elapsed = seconds(tm);
     if (o.verify && e.gpu) {
       Z ref = t->v / 3;
       for (unsigned i = 0; i < o.iterations; ++i)
-        ref = ref * ref % t->v;
+        ref = cp::mod(cp::fast_sqr(ref), t->v);
       if (x != ref)
         throw std::runtime_error("benchmark CPU MISMATCH");
     }
@@ -1002,7 +1380,7 @@ static int run(const std::string &s, Options o) {
     record << json(r.evidence[i]);
   }
   record << "],\"expression\":" << json(s)
-         << ",\"version\":\"0.1.6\",\"completed_unix_seconds\":"
+         << ",\"version\":\"2.0.0\",\"completed_unix_seconds\":"
          << std::time(nullptr) << '}';
   const std::string full = record.str();
   if (!o.output)
@@ -1017,11 +1395,11 @@ static int run(const std::string &s, Options o) {
     if (!o.output->cert_path().empty())
       std::cout << "Evidence: " << o.output->cert_path() << '\n';
   }
-
   return r.status == "COMPOSITE" || r.status == "NOT_PRIME" ? 1
          : r.status == "UNPROVEN"                           ? 3
                                                             : 0;
 }
+
 static void load_helpers(Options &o) {
   std::ifstream f(o.factorfile, std::ios::binary);
   if (!f)
@@ -1029,11 +1407,12 @@ static void load_helpers(Options &o) {
   std::string line;
   unsigned row = 0;
   size_t total = 0;
+  const size_t max_bytes = std::max<size_t>(16777216u, static_cast<size_t>(o.maxbits) * 2u);
   while (std::getline(f, line)) {
     ++row;
     total += line.size();
-    if (total > 4194304 || row > 4096)
-      throw std::runtime_error("factor file limit: 4 MiB, 4096 lines");
+    if (total > max_bytes || row > 4096)
+      throw std::runtime_error("factor file limit exceeded");
     if (row == 1 && line.size() >= 3 && (unsigned char)line[0] == 239 &&
         (unsigned char)line[1] == 187 && (unsigned char)line[2] == 191)
       line.erase(0, 3);
@@ -1053,6 +1432,7 @@ static void load_helpers(Options &o) {
     }
   }
 }
+
 int main(int argc, char **argv) {
   std::signal(SIGINT, signal_stop);
   std::signal(SIGTERM, signal_stop);
@@ -1086,11 +1466,11 @@ int main(int argc, char **argv) {
       else if (a == "--analysis-budget-ms")
         o.budget_ms = number(arg(i), 60000);
       else if (a == "--factor")
-        o.hints.push_back(cp::Parser(arg(i)).parse());
+        o.hints.push_back(cp::Parser(arg(i), o.maxbits).parse());
       else if (a == "--device")
         o.device = number(arg(i), 64);
       else if (a == "--max-bits")
-        o.maxbits = number(arg(i), 4194304);
+        o.maxbits = number(arg(i), 33554432);
       else if (a == "--iterations")
         o.iterations = number(arg(i), 10000000);
       else if (a == "--eval")
@@ -1101,7 +1481,7 @@ int main(int argc, char **argv) {
         o.verify = true;
       else if (a == "--benchmark")
         o.bench = true;
-      else if (a == "--self-test")
+      else if (a == "--self-test" || a == "--selftest")
         o.self = true;
       else if (a == "--quiet")
         o.quiet = true;
@@ -1130,24 +1510,24 @@ int main(int argc, char **argv) {
         if (o.bases.empty())
           throw std::runtime_error("empty bases");
       } else if (a == "--version") {
-        std::cout << "CudaPrimeProver 0.1.6 (Dec 2026, exact NTT)\n";
+        std::cout << "CudaPrimeProver 2.0.0 (Dec 2026, Balanced-Signed 2.5-Conv 3-Pass NTT)\n";
         return 0;
       } else if (a == "--help" || a == "-h") {
         std::cout
-            << "CudaPrimeProver 0.1.6 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
+            << "CudaPrimeProver 2.0.0 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
                "FILE\n--backend cuda|cpu --device N --algorithm "
-               "auto|mr|fermat|prove|proth|pocklington|morrison\n--plan "
+               "auto|mr|fermat|prove|proth|pocklington|morrison|bls\n--plan "
                "--factor EXPR (repeatable)\n--factors FILE (+/- EXPR per line) "
                "--trust-helpers | --prove-helpers\n--analysis-budget-ms "
                "2000\n--log FILE --output-cert FILE "
                "--json\n--progress-interval SECONDS (default 5)\n--bases 2,3,5 "
                "--verify --quiet --max-bits "
-               "4194304\n--eval [--print-value] | --pow BASE "
+               "4194304 (up to 33554432)\n--eval [--print-value] | --pow BASE "
                "EXPONENT\n--benchmark --iterations N | --self-test\nOperators: "
                "+ - * / % ^ ! #; abs/gcd/lcm/pow. Division is exact.\n^ is "
                "right associative; -2^2=-4; n#=product of primes <=n.\nPRP is "
                "not a proof. Exit: 0 completed/pass, 1 composite/not prime,\n2 "
-               "error/interrupted, 3 unproven. No checkpoint/resume in 0.1.\n"
+               "error/interrupted, 3 unproven.\n"
                "Default: short summary; full result JSON appended to "
                "logs/CudaPrimeProver.log.\n"
                "--output-cert creates a new JSON/JSONL evidence file; existing "
@@ -1162,11 +1542,10 @@ int main(int argc, char **argv) {
       throw std::runtime_error("backend must be cuda or cpu");
     if (o.mode != "auto" && o.mode != "mr" && o.mode != "fermat" &&
         o.mode != "prove" && o.mode != "proth" && o.mode != "pocklington" &&
-        o.mode != "morrison")
+        o.mode != "morrison" && o.mode != "bls")
       throw std::runtime_error("invalid mode");
     if (unsigned(o.eval) + unsigned(o.plan) + unsigned(o.bench) +
-            unsigned(o.rawpow) + unsigned(o.self) >
-        1)
+            unsigned(o.rawpow) + unsigned(o.self) > 1)
       throw std::runtime_error("choose one operation");
     if (o.print && !o.eval)
       throw std::runtime_error("--print-value requires --eval");
@@ -1200,8 +1579,9 @@ int main(int argc, char **argv) {
       std::ifstream f(o.file, std::ios::binary);
       if (!f)
         throw std::runtime_error("cannot open expression file");
-      std::string data(1048577, 0);
-      f.read(data.data(), data.size());
+      const size_t max_bytes = std::max<size_t>(16777216u, static_cast<size_t>(o.maxbits) / 2u + 1048576u);
+      std::string data(max_bytes + 1u, 0);
+      f.read(data.data(), static_cast<std::streamsize>(data.size()));
       data.resize(static_cast<size_t>(f.gcount()));
       if (f.bad())
         throw std::runtime_error("expression file read error");
@@ -1214,8 +1594,8 @@ int main(int argc, char **argv) {
       std::string s;
       int status = 0;
       while (std::getline(f, s)) {
-        if (s.find_first_not_of(" \t\r") == std::string::npos ||
-            s[s.find_first_not_of(" \t\r")] == ';')
+        auto idx = s.find_first_not_of(" \t\r");
+        if (idx == std::string::npos || s[idx] == ';')
           continue;
         status = std::max(status, run(s, o));
       }

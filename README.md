@@ -12,11 +12,13 @@ Version **0.1.4** fixes the Morrison N+1 branch stall on large factorial quotien
 
 Version **0.1.5** adds a 3-pass fused mixed-radix top-group NTT, zero-bank-conflict `SWIZ64` coalesced carry kernels, and unified **CUDA 13** builds (Windows CUDA 13.3 + Ubuntu 22.04 CUDA 13.0, **NVIDIA Driver R580+ required**). On an RTX 5090, 1M-digit GFN16 (`1814570323033282^65536+1`) squaring speeds up by **+31.9%** (`0.0641 → 0.0486 ms/sq`). See [release notes](docs/release-v0.1.5.md).
 
-Version **0.1.7** adds zero-DIF cached forward-NTT squaring for Morrison/Lucas ladders (+9.4% Morrison), coalesced spectrum loads (+14.8% Pocklington), `sm_count >= 80`-gated RTX 4090/5090 saturation, 4M-limb CPU NTT + `O(D log^2 D)` decimal parsing, and fixes `g >= 22` shift UB. See [release notes](docs/release-v0.1.7.md).
+Version **2.0.0** is a full two-round Roofline/SASS/LOO architectural overhaul: **Balanced-Signed 2.5-Conv** (`g<=23, s<=21`, 2x CRT capacity, `-25%` NTT length at 4M bits, 188M-bit ceiling), **pure 2.0-mont/bit Morrison V-ladder** + **1.0-mont/bit trailing-zero squaring** + fused Lucas subtract + adaptive reserve (`26951!/24341-1` drops from `>120 s` timeout to **`19.70 s`**, **25x** faster than PFGW), **BLS Combined `N-1`/`N+1`** (`--algorithm bls`), **Huffman product trees**, **GPU-resident Miller-Rabin** (`>10x`), 0-`divq` 2-tier host NTT + guard-bit-contracted Newton `divmod`/`pow2_mod` (`>10,000x` `--eval` on Windows zero-GMP), and **0 spill / 0 CALL / 0 compute-sanitizer errors** across all 386 compiled kernels on `sm_86/89/100/120` (**343/343** `--self-test` PASS). See [release notes](docs/release-v2.0.0.md).
+
+Version **0.1.7** adds zero-DIF cached forward-NTT squaring for Morrison/Lucas ladders (+9.4% Morrison), coalesced spectrum loads (+14.8% Pocklington), `sm_count >= 80`-gated RTX 4090/5090 saturation, 4M-limb CPU NTT + `O(D log^2 D)` decimal parsing, and fixes `g >= 22` shift UB. See [release notes](docs/release-v2.0.0.md).
 
 Version **0.1.6** fixes missing `r.evidence` recording in Morrison proof results, caches small-power squaring graphs (`e_sq4/8/16/64`) alongside 4-bit pattern CUDA graphs, and ships portable 4-SM builds for Windows x64 (CUDA 13.3, R580+) and Ubuntu 22.04 Linux x86-64 (CUDA 12.8, `GLIBC 2.34`, static `cudart`/`libstdc++`/`libgcc`, R570+). See [release notes](docs/release-v0.1.6.md).
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v0.1.7.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v2.0.0.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 

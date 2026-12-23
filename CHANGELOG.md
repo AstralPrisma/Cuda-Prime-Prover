@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0.0 (2026-12-24)
+
+- **Balanced-Signed 2.5-Conv & NTT Architecture**:
+  - Upgraded from unsigned `g<=22, s<=20` to **Balanced-Signed 2.5-Conv (`g<=23, s<=21`)**, doubling CRT capacity (`-25%` NTT length at 4M bits, extending ceiling to 188M bits / 56.8M digits).
+  - Eliminated 5-pass NTT cliff across 200K-1.5M bits (`top_fused_smallG`), fixed Stage-2 bank conflicts, added 0-conflict `tile512`/`tile1024`, unified workspace slab, and reduced launches/sq to 15 with static `W=64` device-cursor graphs + persistent Lucas graphs.
+  - Lowered `mont_mul_lazy` to 3 SASS instructions (`KBN_OPT_MONT3`), replaced `ISETP+@P` with `IMNMX`, fused Lucas `±P*Qk`/`±2*Qk` directly into `crt_cyclic_add_carry_signed_kernel` (`+12.77%` LOO gain), achieving **0 spill, 0 CALL, 0 LOCAL, 0 STACK** across all 386 compiled kernels on `sm_86/89/100/120` and **0 `compute-sanitizer` errors**.
+  - Core squaring **1.19x-1.50x** faster across 50K-4M bits on RTX 4090 (`η_eff` up to `77.3%`).
+- **Prover & Algorithm Breakthroughs**:
+  - Replaced Morrison `lucas_pair_uvq_gpu` (`4.2-5.7 mont/bit`) with **pure 2.0-mont/bit V-ladder** + **1.0-mont/bit trailing-zero squaring** + adaptive reserve + Riesel `q=2` shortcut: `26951!/24341-1` (357,779 bits) drops from `>120 s` to **`19.70 s`** (**25.0x** vs PFGW); `t=8,d=2,x=170(-)` drops from `3.86 s` to **`0.49 s`** (**7.9x**) on RTX 4060.
+  - Added **BLS Combined `N-1`/`N+1`** (`--algorithm bls` & `auto`), **Huffman bit-length-weighted product trees**, **2-conv fast `decode()`**, and **GPU-resident Miller-Rabin** (`>10x` on 382K bits).
+- **Host Zero-GMP Engine & Correctness Hardening**:
+  - Added `fast_bigmul.hpp`: static `libgmp.a` on Linux; 2-tier 19/16-bit 2-thread 0-`divq` Shoup+Mont NTT (up to 268.4M product bits) + guard-bit-contracted Newton `newton_recip`/`divmod`/`pow2_mod` (`cur=48, next=2*cur-4`, eliminating `C_{k+1}=C_k^2+1` precision drift) on Windows (`/MT`, only `KERNEL32.dll`).
+  - Resolved 62-bit signed carry bias for large `scale_a`, Morrison `p^2*r` unit-leaf soundness invariant, BLS `lcm(F_1, F_2)` + `r = N % M` check, `>10.48M`-bit multi-chunk carry resolver, and expanded `--self-test` to **343/343 PASS**.
+
 ## 0.1.7 — 2026-12-17
 
 - Add zero-DIF cached forward-NTT squaring (`ntt_tile2048_cached_sq_kernel` / `ntt_tile4096_cached_sq_kernel`) for Lucas/Morrison V-ladders (3 -> 2 forward NTTs/bit, +9.4% Morrison on RTX 4060).
