@@ -349,6 +349,7 @@ struct SideCert {
   bool composite = false;
   Z certified = 1;
   bool conditional = false;
+  std::vector<cp::Factor> certified_factors;
   std::vector<std::string> evidence;
   std::string composite_reason;
 };
@@ -503,6 +504,7 @@ static SideCert run_pocklington_core(Engine &e, const cp::Side &s,
         out.certified =
             cp::fast_mul(out.certified, cp::powz(pending[j].q, pending[j].exponent));
       out.conditional |= pending[j].assumed;
+      out.certified_factors.push_back(pending[j]);
       out.evidence.push_back("q=0x" + hex(pending[j].q) +
                              " exponent=" + std::to_string(pending[j].exponent) +
                              " a=" + std::to_string(base));
@@ -632,6 +634,7 @@ static SideCert run_morrison_core(Engine &e, const std::vector<cp::Factor> &pend
       }
       out.certified = Z(1) << pending[0].exponent;
       out.conditional = pending[0].assumed;
+      out.certified_factors = {pending[0]};
       out.evidence.clear();
       out.evidence.push_back("q=0x" + hex(pending[0].q) +
                              " exponent=" + std::to_string(pending[0].exponent) +
@@ -737,8 +740,9 @@ static SideCert run_morrison_core(Engine &e, const std::vector<cp::Factor> &pend
     if (have_unit && is_enough(certified)) {
       out.certified = certified;
       out.conditional = conditional;
+      out.certified_factors = std::move(certified_factors);
       out.evidence.clear();
-      for (const auto &f : certified_factors) {
+      for (const auto &f : out.certified_factors) {
         out.evidence.push_back("q=0x" + hex(f.q) +
                                " exponent=" + std::to_string(f.exponent) +
                                " P=" + std::to_string(P) +
@@ -899,6 +903,207 @@ static Result bls_combined(Engine &e, const cp::Side &s_minus, const cp::Side &s
   return r;
 }
 
+static std::string compact_hex_z(const Z &x) {
+  const unsigned bx = cp::bits(x);
+  if (bx <= 4096u)
+    return "0x" + hex(x);
+  Z mag = x < 0 ? Z(-x) : x;
+  return std::string(x < 0 ? "-bits:" : "bits:") + std::to_string(bx) +
+         ",low64=0x" + hex(mag & ((Z(1) << 64) - 1));
+}
+
+static bool verify_certified_product(const std::vector<cp::Factor> &fs,
+                                     const Z &expected) {
+  std::set<Z> seen;
+  std::vector<Z> odd_powers;
+  unsigned pow2_e = 0;
+  for (const auto &f : fs) {
+    if (f.q < 2 || f.exponent == 0 || !(f.proven || f.assumed))
+      return false;
+    if (!seen.insert(f.q).second)
+      return false;
+    if (f.q == 2)
+      pow2_e = f.exponent;
+    else
+      odd_powers.push_back(cp::powz(f.q, f.exponent));
+  }
+  Z prod = cp::balanced_product(odd_powers, 0, odd_powers.size());
+  if (pow2_e > 0)
+    prod <<= pow2_e;
+  return prod == expected;
+}
+
+// Brillhart-Lehmer-Selfridge (1975) Theorem 5 (N-1 Cubic-Root Proof, 33.33% threshold):
+//   - Requires F1 even (mandatory full 2^{v_2(N-1)}) and gcd(F1, R1) == 1 (every factor carries full valuation).
+//   - Certifies minimal factor subset via shared-exponent-tree run_pocklington_core().
+//   - Verifies N < (B1*F1 + 1)*(2*F1^2 + (r - B1)*F1 + 1) (B1=1) and (s==0 or r^2 - 8*s nonsquare).
+static Result bls5_nminus1(Engine &e, const cp::Side &s) {
+  Result r{"UNPROVEN", "BLS75 Theorem 5 (N-1 cubic)", {}};
+  auto sub = cp::select_bls5_subset(s, e.n, 1);
+  if (!sub.eval.valid_preconditions || !sub.eval.bound_ok) {
+    r.evidence.push_back(
+        "insufficient usable N-1 factorization for BLS75 Theorem 5 "
+        "(need even unitary F1 with N < (F1+1)*(2*F1^2+(r-1)*F1+1))");
+    return r;
+  }
+  if (sub.eval.disc_is_square) {
+    if (sub.eval.algebraic_factor > 1 && sub.eval.algebraic_factor < e.n) {
+      r.status = "COMPOSITE";
+      r.evidence.push_back("BLS75 Theorem 5 square discriminant factor=" +
+                           compact_hex_z(sub.eval.algebraic_factor));
+      return r;
+    }
+    r.evidence.push_back("BLS75 Theorem 5 discriminant r^2-8*s is a perfect square");
+    return r;
+  }
+
+  auto sc = run_pocklington_core(e, s, sub.factors, false);
+  if (sc.composite) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back(sc.composite_reason);
+    return r;
+  }
+  if (!verify_certified_product(sc.certified_factors, sc.certified)) {
+    r.evidence.push_back("BLS75 Theorem 5 certified factor product mismatch");
+    return r;
+  }
+  auto ev = cp::eval_bls5(e.n, sc.certified, 1, &sc.certified_factors, true);
+  if (ev.disc_is_square && ev.algebraic_factor > 1 && ev.algebraic_factor < e.n) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back("BLS75 Theorem 5 square discriminant factor=" +
+                         compact_hex_z(ev.algebraic_factor));
+    return r;
+  }
+  if (!ev.sufficient) {
+    r.evidence = std::move(sc.evidence);
+    r.evidence.push_back("BLS75 Theorem 5 post-certification check insufficient");
+    return r;
+  }
+
+  r.status = sc.conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
+  r.evidence = std::move(sc.evidence);
+  r.evidence.push_back("theorem=BLS75 Theorem 5 (N-1 cubic); F1_bits=" +
+                       std::to_string(cp::bits(sc.certified)) +
+                       " R1_bits=" + std::to_string(cp::bits(ev.R1)) +
+                       " F1_even=true gcd(F1,R1)=1 B1=1");
+  r.evidence.push_back("s=" + compact_hex_z(ev.s) +
+                       " r=" + compact_hex_z(ev.r) +
+                       " bound_check=PASS" +
+                       " discriminant_check=" +
+                       (ev.s == 0 ? std::string("s=0") : std::string("r^2-8*s:nonsquare")) +
+                       " witness_gcd_check=PASS");
+  return r;
+}
+
+// Brillhart-Lehmer-Selfridge (1975) Theorem 17 / 19 (N+1 Cubic-Root Proof, 33.33% threshold):
+//   - Requires F2 >= 4 even (mandatory full 2^{v_2(N+1)}) and gcd(F2, R2) == 1.
+//   - Certifies factor subset in ONE Lucas sequence (P, Q) via run_morrison_core().
+//   - Verifies N < min((B2*F2+1)*(2*F2^2+(B2+r)*F2-1), (B2*F2-1)*(4*F2^2+(B2-r)*F2+1)) (B2=1)
+//     and BOTH discriminants (s==0 or r^2+8*s nonsquare) AND ((2*F2-r)^2+8*(s+1) nonsquare).
+static Result bls19_nplus1(Engine &e, const cp::Side &s) {
+  Result r{"UNPROVEN", "BLS75 Theorem 17/19 (N+1 cubic)", {}};
+  auto sub = cp::select_bls19_subset(s, e.n, 1);
+  if (!sub.eval.valid_preconditions || !sub.eval.bound_ok) {
+    r.evidence.push_back(
+        "insufficient usable N+1 factorization for BLS75 Theorem 17/19 "
+        "(need even unitary F2>=4 with N < cubic bound)");
+    return r;
+  }
+  if (sub.eval.disc_plus_is_square || sub.eval.disc_minus_is_square) {
+    if (sub.eval.algebraic_factor > 1 && sub.eval.algebraic_factor < e.n) {
+      r.status = "COMPOSITE";
+      r.evidence.push_back("BLS75 Theorem 17/19 square discriminant factor=" +
+                           compact_hex_z(sub.eval.algebraic_factor));
+      return r;
+    }
+    r.evidence.push_back("BLS75 Theorem 17/19 discriminant is a perfect square");
+    return r;
+  }
+
+  std::vector<cp::Factor> pending = sub.factors;
+  std::set<Z> chosen;
+  for (const auto &f : pending)
+    chosen.insert(f.q);
+  if (pending.size() > 2 && s.factors.size() > pending.size()) {
+    std::vector<cp::Factor> extra;
+    for (const auto &f : s.factors) {
+      if ((f.proven || f.assumed) && !chosen.count(f.q) && cp::is_unitary_in_side(s, f))
+        extra.push_back(f);
+    }
+    std::sort(extra.begin(), extra.end(), [](const cp::Factor &a, const cp::Factor &b) {
+      return cp::factor_weight_bits(a) > cp::factor_weight_bits(b);
+    });
+    const unsigned n_mod4 = static_cast<unsigned>(e.n.backend().limbs()[0] & 3u);
+    double loss_mu = 0.0, loss_var = 0.0;
+    for (const auto &f : pending) {
+      if (!(n_mod4 == 3 && f.q == 2) && cp::bits(f.q) <= 30) {
+        const double w = cp::factor_weight_bits(f);
+        const double p_fail = 1.0 / static_cast<double>(f.q.convert_to<uint64_t>());
+        loss_mu += w * p_fail;
+        loss_var += w * w * p_fail * (1.0 - p_fail);
+      }
+    }
+    const uint64_t third_bits = (static_cast<uint64_t>(cp::bits(e.n)) + 2ull) / 3ull;
+    const uint64_t stat_res = static_cast<uint64_t>(std::ceil(loss_mu + 2.5 * std::sqrt(loss_var)));
+    const uint64_t need_bits = third_bits + std::max<uint64_t>(32ull, std::min<uint64_t>(stat_res, third_bits / 2ull));
+    Z accF = sub.F;
+    for (const auto &f : extra) {
+      if (cp::bits(accF) >= need_bits)
+        break;
+      pending.push_back(f);
+      accF = cp::fast_mul(accF, cp::powz(f.q, f.exponent));
+    }
+  }
+
+  int P = 0, Q = 0;
+  unsigned rounds = 0;
+  auto sc = run_morrison_core(
+      e, pending, [&](const Z &c) { return cp::bls19_bound_only(e.n, c, 1); },
+      P, Q, rounds);
+  if (sc.composite) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back(sc.composite_reason);
+    return r;
+  }
+  if (sc.certified_factors.empty() ||
+      !verify_certified_product(sc.certified_factors, sc.certified)) {
+    r.evidence = std::move(sc.evidence);
+    r.evidence.push_back("BLS75 Theorem 17/19 insufficient certified same-sequence subset");
+    return r;
+  }
+  auto ev = cp::eval_bls19(e.n, sc.certified, 1, &sc.certified_factors, true);
+  if ((ev.disc_plus_is_square || ev.disc_minus_is_square) &&
+      ev.algebraic_factor > 1 && ev.algebraic_factor < e.n) {
+    r.status = "COMPOSITE";
+    r.evidence.push_back("BLS75 Theorem 17/19 square discriminant factor=" +
+                         compact_hex_z(ev.algebraic_factor));
+    return r;
+  }
+  if (!ev.sufficient) {
+    r.evidence = std::move(sc.evidence);
+    r.evidence.push_back("BLS75 Theorem 17/19 post-certification check insufficient");
+    return r;
+  }
+
+  const int64_t D = static_cast<int64_t>(P) * P - 4LL * Q;
+  r.status = sc.conditional ? "PRIME_ASSUMING_HELPERS" : "PRIME";
+  r.evidence = std::move(sc.evidence);
+  r.evidence.push_back("theorem=BLS75 Theorem 17/19 (N+1 cubic); F2_bits=" +
+                       std::to_string(cp::bits(sc.certified)) +
+                       " R2_bits=" + std::to_string(cp::bits(ev.R2)) +
+                       " F2_even=true gcd(F2,R2)=1 B2=1 P=" + std::to_string(P) +
+                       " Q=" + std::to_string(Q) + " D=" + std::to_string(D) +
+                       " jacobi(D,N)=-1 rounds=" + std::to_string(rounds));
+  r.evidence.push_back("s=" + compact_hex_z(ev.s) +
+                       " r=" + compact_hex_z(ev.r) +
+                       " bound_check=PASS" +
+                       " discriminant_check=" +
+                       (ev.s == 0 ? std::string("s=0") : std::string("r^2+8*s:nonsquare")) +
+                       ",(2*F2-r)^2+8*(s+1):nonsquare" +
+                       " U_(N+1)=0; certified same-sequence factor gcds=1");
+  return r;
+}
+
 static bool mr(Engine &e, uint64_t base, std::vector<std::string> &ev) {
   Z a = cp::mod(Z(base), e.n);
   if (a == 0)
@@ -981,12 +1186,19 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
     return out;
   }
   if (o.mode == "auto" || o.mode == "prove" || o.mode == "proth" ||
-      o.mode == "pocklington" || o.mode == "morrison" || o.mode == "bls") {
-    const bool need_both = (o.mode == "morrison" || o.mode == "bls");
+      o.mode == "pocklington" || o.mode == "morrison" || o.mode == "bls" ||
+      o.mode == "bls5" || o.mode == "bls17" || o.mode == "bls19") {
+    const bool need_both =
+        (o.mode == "morrison" || o.mode == "bls" || o.mode == "bls17" ||
+         o.mode == "bls19");
+    const bool allow_proth_shortcut =
+        (o.mode == "auto" || o.mode == "prove" || o.mode == "proth");
     auto plan = cp::analyze(t, o.hints, o.helpers, o.trust, o.budget_ms,
-                            o.prove_helpers, need_both);
+                            o.prove_helpers, need_both, allow_proth_shortcut);
     std::string selected =
         (o.mode == "auto" || o.mode == "prove") ? plan.choice : o.mode;
+    if (selected == "bls17")
+      selected = "bls19";
     if (!o.quiet)
       std::cerr << "selected " << selected
                 << "; usable N-1 factor bits=" << cp::bits(plan.minus.F)
@@ -1050,6 +1262,22 @@ static Result test(const cp::Tree &t, const Options &o, unsigned depth = 0) {
       r.evidence.insert(r.evidence.begin(), out.evidence.begin(),
                         out.evidence.end());
       if (r.status != "UNPROVEN" || o.mode == "morrison")
+        return r;
+    }
+    if (selected == "bls5" || selected == "recursive-bls5") {
+      prove_factors(plan.minus);
+      auto r = bls5_nminus1(e, plan.minus);
+      r.evidence.insert(r.evidence.begin(), out.evidence.begin(),
+                        out.evidence.end());
+      if (r.status != "UNPROVEN" || o.mode == "bls5")
+        return r;
+    }
+    if (selected == "bls19" || selected == "recursive-bls19") {
+      prove_factors(plan.plus);
+      auto r = bls19_nplus1(e, plan.plus);
+      r.evidence.insert(r.evidence.begin(), out.evidence.begin(),
+                        out.evidence.end());
+      if (r.status != "UNPROVEN" || o.mode == "bls17" || o.mode == "bls19")
         return r;
     }
     if (selected == "bls") {
@@ -1245,6 +1473,152 @@ static void selftest(const Options &o) {
     require(test(cp::Parser("1009*1013").parse(), bls_o).status == "COMPOSITE", "BLS rejects 1009*1013");
   }
 
+  // 6. fast_isqrt / is_perfect_square + Additive AST common-factor extraction + BLS75 Cubic (Thm 5 & Thm 17/19)!
+  {
+    // 6a. Exact isqrt / is_perfect_square across small and 100k-bit values
+    Z s100k = (Z(1) << 50000) + 0x123456789abcdefULL;
+    Z sq100k = cp::fast_sqr(s100k);
+    Z rt_out;
+    require(cp::is_perfect_square(sq100k, &rt_out) && rt_out == s100k, "is_perfect_square 100k-bit exact");
+    require(!cp::is_perfect_square(sq100k - 1), "is_perfect_square 100k-bit sq-1");
+    require(!cp::is_perfect_square(sq100k + 1), "is_perfect_square 100k-bit sq+1");
+    require(!cp::is_perfect_square(Z(-16)), "is_perfect_square negative");
+    require(cp::is_perfect_square(Z(0), &rt_out) && rt_out == 0, "is_perfect_square zero");
+
+    // 6b. Additive AST common-factor extraction (including left-hand 1, >64-bit coeff, residual valuation!)
+    auto p_pal = cp::analyze(cp::Parser("10^2000+1213121*10^997+1").parse(), {}, {}, false, 0, false, true);
+    require(p_pal.choice == "bls5" && p_pal.minus.cubic_sufficient && cp::bits(p_pal.minus.F) >= 3310u,
+            "AST common-factor extraction 2001d palindrome (budget=0)");
+    auto p_left1 = cp::analyze(cp::Parser("1+10^2000+1213121*10^997").parse(), {}, {}, false, 0, false, true);
+    require(p_left1.choice == "bls5" && p_left1.minus.F == p_pal.minus.F,
+            "AST common-factor extraction with left-hand 1+");
+    auto p_res = cp::analyze(cp::Parser("3*10^100+7*10^100+1").parse(), {}, {}, false, 0, false, false);
+    require(p_res.minus.F == cp::powz(Z(10), 101) && p_res.minus.complete,
+            "AST common-factor extraction strips residual sum valuation");
+    auto p_bigc = cp::analyze(cp::Parser("10^241-1000000000242420000000001*10^108-1").parse(), {}, {}, false, 0, false, true);
+    require(p_bigc.choice == "bls19" && p_bigc.plus.cubic_sufficient,
+            "AST common-factor extraction with >64-bit coeff selects bls19");
+
+    // 6c. Real cubic-range primes (34%-50% factored) via auto, prove, bls5, bls19 (with --verify!)
+    Options prove_o = opts;
+    prove_o.mode = "prove";
+    Options bls5_o = opts;
+    bls5_o.mode = "bls5";
+    auto r_p2001_prove = test(cp::Parser("10^2000+1213121*10^997+1").parse(), prove_o);
+    require(r_p2001_prove.status == "PRIME", "prove proves 2001d palindromic prime");
+    auto r_p2001 = test(cp::Parser("10^2000+1213121*10^997+1").parse(), bls5_o);
+    require(r_p2001.status == "PRIME" && r_p2001.method.find("Theorem 5") != std::string::npos,
+            "BLS5 proves 2001d palindromic prime");
+    auto r_m38 = test(cp::Parser("10^400+1307*10^155+1").parse(), prove_o);
+    require(r_m38.status == "PRIME" && r_m38.method.find("Theorem 5") != std::string::npos,
+            "BLS5 proves 38.75% N-1 prime");
+    auto r_n121 = test(cp::Parser("10^121-100060001*10^56-1").parse(), prove_o);
+    require(r_n121.status == "PRIME" && r_n121.method.find("Theorem 17/19") != std::string::npos,
+            "BLS19 proves 121d negative palindromic prime");
+    auto r_n241 = test(cp::Parser("10^241-1000000000242420000000001*10^108-1").parse(), prove_o);
+    require(r_n241.status == "PRIME" && r_n241.method.find("Theorem 17/19") != std::string::npos,
+            "BLS19 proves 241d negative palindromic prime (>64-bit C)");
+    auto r_n1m4 = test(cp::Parser("2*5^500+1172*2*5^200-1").parse(), prove_o);
+    require(r_n1m4.status == "PRIME" && r_n1m4.method.find("Theorem 17/19") != std::string::npos,
+            "BLS19 proves 40.1% N=1 mod 4 prime");
+    auto r_p38 = test(cp::Parser("10^400-31*10^155-1").parse(), prove_o);
+    require(r_p38.status == "PRIME" && r_p38.method.find("Theorem 17/19") != std::string::npos,
+            "BLS19 proves 38.75% N+1 prime");
+
+    // 6d. Adversarial BLS5 square-discriminant composites & precondition boundary rejections!
+    {
+      // Direct theorem check on cube N = 11^3 = 1331, F1 = 10 -> Delta = 121 = 11^2 -> MUST reject & factor!
+      auto e_cube = cp::eval_bls5(Z(1331), Z(10));
+      require(e_cube.valid_preconditions && e_cube.bound_ok && e_cube.disc_is_square &&
+              !e_cube.sufficient && e_cube.algebraic_factor == 11,
+              "BLS5 rejects cube 11^3 via square discriminant");
+      // Exact bound equality composite N = 7*73 = 511, F1 = 6 -> bound == 511 -> MUST reject!
+      auto e_eq = cp::eval_bls5(Z(511), Z(6));
+      require(e_eq.valid_preconditions && !e_eq.bound_ok && !e_eq.sufficient,
+              "BLS5 rejects exact bound equality N=511");
+      // Semiprime N = (F1+1)*(2*F1+1) with F1 = 10^20 (even, gcd(F1,R1)=1, F1 ~ N^0.5) -> Delta = 1^2!
+      Z F1_sp = cp::powz(Z(10), 20);
+      Z N_sp = cp::fast_mul(F1_sp + 1, (F1_sp << 1) + 1);
+      auto e_sp = cp::eval_bls5(N_sp, F1_sp);
+      require(e_sp.valid_preconditions && e_sp.bound_ok && e_sp.disc_is_square &&
+              !e_sp.sufficient && e_sp.algebraic_factor == F1_sp + 1,
+              "BLS5 rejects semiprime (F1+1)(2*F1+1) via square discriminant");
+      // Perfect square N = 1009^2 with F1 = 1008 -> gcd(1008, 1010) = 2 > 1 -> MUST reject precondition!
+      auto e_sq = cp::eval_bls5(Z(1009) * 1009, Z(1008));
+      require(!e_sq.valid_preconditions && !e_sq.sufficient,
+              "BLS5 rejects perfect square 1009^2 via gcd(F1,R1)>1");
+      // Odd F1 (5^100) and partial power (2^50 * 5^50 for 10^100) -> MUST reject precondition!
+      Z N_pal_tmp = cp::powz(Z(10), 400) + Z(1307) * cp::powz(Z(10), 155) + 1;
+      require(!cp::eval_bls5(N_pal_tmp, cp::powz(Z(5), 155)).valid_preconditions,
+              "BLS5 rejects odd F1");
+      require(!cp::eval_bls5(N_pal_tmp, cp::powz(Z(10), 154)).valid_preconditions,
+              "BLS5 rejects partial power gcd(F1,R1)>1");
+      // End-to-end algebraic palindrome composite: 10^400 + 10000000001*10^195 + 1 = (10^195+1)*(10^205+1)
+      auto r_alg5 = test(cp::Parser("10^400+10000000001*10^195+1").parse(), prove_o);
+      require(r_alg5.status == "COMPOSITE", "BLS5 end-to-end rejects algebraic palindrome composite");
+      // Trial-division-proof 40%-factored 61d*66d semiprime: (10000000077*10^50+1)*(1000000000000146*10^50+1)
+      auto r_sp5 = test(cp::Parser("10000000077001460000011242*10^100+1000010000000223*10^50+1").parse(), prove_o);
+      require(r_sp5.status == "COMPOSITE" && !r_sp5.evidence.empty() &&
+              r_sp5.evidence[0].find("square discriminant factor=") != std::string::npos,
+              "BLS5 end-to-end catches 40% 61d*66d semiprime via square discriminant");
+    }
+
+    // 6e. Adversarial BLS19 square-discriminant composites (BOTH k=0 and k=-1 traps!) & boundaries!
+    {
+      // k = -1 s = 0 trap: N = 119 = 7*17, F2 = 8, s = 0, r = 15 -> Delta_minus = 9 = 3^2!
+      auto e119 = cp::eval_bls19(Z(119), Z(8));
+      require(e119.valid_preconditions && e119.bound_ok && e119.disc_minus_is_square &&
+              !e119.sufficient && e119.algebraic_factor == 7,
+              "BLS19 rejects N=119 (s=0, k=-1 trap)");
+      // k = -1 trap where Delta_plus = 377 is nonsquare, Delta_minus = 49 = 7^2: N = 803 = 11*73, F2 = 12!
+      auto e803 = cp::eval_bls19(Z(803), Z(12));
+      require(e803.valid_preconditions && e803.bound_ok && !e803.disc_plus_is_square &&
+              e803.disc_minus_is_square && !e803.sufficient && e803.algebraic_factor == 11,
+              "BLS19 rejects N=803 via k=-1 discriminant");
+      // k = -1 trap N = 3653 = 13*281, F2 = 14 -> Delta_plus = 153 nonsquare, Delta_minus = 441 = 21^2!
+      auto e3653 = cp::eval_bls19(Z(3653), Z(14));
+      require(e3653.valid_preconditions && e3653.bound_ok && !e3653.disc_plus_is_square &&
+              e3653.disc_minus_is_square && !e3653.sufficient && e3653.algebraic_factor == 13,
+              "BLS19 rejects N=3653 via k=-1 discriminant");
+      // Odd F2, F2=2 (<4), and partial power gcd(F2,R2)>1 -> MUST reject preconditions!
+      Z N_n_tmp = cp::powz(Z(10), 400) - Z(31) * cp::powz(Z(10), 155) - 1;
+      require(!cp::eval_bls19(N_n_tmp, cp::powz(Z(5), 155)).valid_preconditions,
+              "BLS19 rejects odd F2");
+      require(!cp::eval_bls19(N_n_tmp, cp::powz(Z(10), 154)).valid_preconditions,
+              "BLS19 rejects partial power gcd(F2,R2)>1");
+      require(!cp::eval_bls19(Z(17), Z(2)).valid_preconditions,
+              "BLS19 rejects F2 < 4");
+      // End-to-end algebraic N+1 composites: BOTH Delta_minus and Delta_plus square!
+      auto r_alg19m = test(cp::Parser("10^400-9999999999*10^195-1").parse(), prove_o);
+      require(r_alg19m.status == "COMPOSITE", "BLS19 end-to-end rejects Delta_minus=square composite");
+      auto r_alg19p = test(cp::Parser("10^400+9999999999*10^195-1").parse(), prove_o);
+      require(r_alg19p.status == "COMPOSITE", "BLS19 end-to-end rejects Delta_plus=square composite");
+      // Trial-division-proof 40%-factored 61d*66d semiprimes: MUST trigger Theorem 17/19 square discriminant!
+      auto r_sp19m = test(cp::Parser("10000000163001460000023798*10^100-999989999999983*10^50-1").parse(), prove_o);
+      require(r_sp19m.status == "COMPOSITE" && !r_sp19m.evidence.empty() &&
+              r_sp19m.evidence[0].find("square discriminant factor=") != std::string::npos,
+              "BLS19 end-to-end catches 40% 61d*66d semiprime via k=-1 square discriminant");
+      auto r_sp19p = test(cp::Parser("10000000008000490000000392*10^100+999990000000041*10^50-1").parse(), prove_o);
+      require(r_sp19p.status == "COMPOSITE" && !r_sp19p.evidence.empty() &&
+              r_sp19p.evidence[0].find("square discriminant factor=") != std::string::npos,
+              "BLS19 end-to-end catches 40% 61d*66d semiprime via k=0 square discriminant");
+    }
+
+    // 6f. Below-cubic-root boundary (~31.65% < 33.33%): prove -> UNPROVEN, auto -> PRP (NEVER PRIME!)
+    {
+      Options auto_o = opts;
+      auto_o.mode = "auto";
+      require(test(cp::Parser("10^190+3513*10^60+1").parse(), prove_o).status == "UNPROVEN",
+              "Below-cubic N-1 (31.65%) MUST be UNPROVEN in prove mode");
+      require(test(cp::Parser("10^190+3513*10^60+1").parse(), auto_o).status == "PRP",
+              "Below-cubic N-1 (31.65%) MUST fall back to PRP in auto mode");
+      require(test(cp::Parser("10^190-677*10^60-1").parse(), prove_o).status == "UNPROVEN",
+              "Below-cubic N+1 (31.65%) MUST be UNPROVEN in prove mode");
+      require(test(cp::Parser("10^190-677*10^60-1").parse(), auto_o).status == "PRP",
+              "Below-cubic N+1 (31.65%) MUST fall back to PRP in auto mode");
+    }
+  }
+
   std::cout << "{\"self_test\":\"PASS\",\"checks\":" << checked << "}\n";
 }
 
@@ -1255,6 +1629,8 @@ static void show_side(const cp::Side &s) {
             << (s.budget_exhausted ? "true" : "false")
             << ",\"complete\":" << (s.complete ? "true" : "false")
             << ",\"sufficient\":" << (s.sufficient ? "true" : "false")
+            << ",\"cubic_sufficient\":"
+            << (s.cubic_sufficient ? "true" : "false")
             << ",\"unfactored_bits\":" << cp::bits(s.remainder)
             << ",\"factors\":[";
   for (size_t i = 0; i < s.factors.size(); ++i) {
@@ -1380,7 +1756,7 @@ static int run(const std::string &s, Options o) {
     record << json(r.evidence[i]);
   }
   record << "],\"expression\":" << json(s)
-         << ",\"version\":\"2.0.0\",\"completed_unix_seconds\":"
+         << ",\"version\":\"2.1.0\",\"completed_unix_seconds\":"
          << std::time(nullptr) << '}';
   const std::string full = record.str();
   if (!o.output)
@@ -1510,13 +1886,13 @@ int main(int argc, char **argv) {
         if (o.bases.empty())
           throw std::runtime_error("empty bases");
       } else if (a == "--version") {
-        std::cout << "CudaPrimeProver 2.0.0 (Dec 2026, Balanced-Signed 2.5-Conv 3-Pass NTT)\n";
+        std::cout << "CudaPrimeProver 2.1.0 (Dec 2026, BLS75 Cubic Thm5/17/19 + Additive AST + Balanced-Signed 2.5-Conv 3-Pass NTT)\n";
         return 0;
       } else if (a == "--help" || a == "-h") {
         std::cout
-            << "CudaPrimeProver 2.0.0 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
+            << "CudaPrimeProver 2.1.0 (Dec 2026)\n--expr EXPR | --file FILE | --batch "
                "FILE\n--backend cuda|cpu --device N --algorithm "
-               "auto|mr|fermat|prove|proth|pocklington|morrison|bls\n--plan "
+               "auto|mr|fermat|prove|proth|pocklington|morrison|bls5|bls17|bls19|bls\n--plan "
                "--factor EXPR (repeatable)\n--factors FILE (+/- EXPR per line) "
                "--trust-helpers | --prove-helpers\n--analysis-budget-ms "
                "2000\n--log FILE --output-cert FILE "
@@ -1542,7 +1918,8 @@ int main(int argc, char **argv) {
       throw std::runtime_error("backend must be cuda or cpu");
     if (o.mode != "auto" && o.mode != "mr" && o.mode != "fermat" &&
         o.mode != "prove" && o.mode != "proth" && o.mode != "pocklington" &&
-        o.mode != "morrison" && o.mode != "bls")
+        o.mode != "morrison" && o.mode != "bls" && o.mode != "bls5" &&
+        o.mode != "bls17" && o.mode != "bls19")
       throw std::runtime_error("invalid mode");
     if (unsigned(o.eval) + unsigned(o.plan) + unsigned(o.bench) +
             unsigned(o.rawpow) + unsigned(o.self) > 1)

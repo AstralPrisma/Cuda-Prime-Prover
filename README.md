@@ -12,19 +12,21 @@ Version **0.1.4** fixes the Morrison N+1 branch stall on large factorial quotien
 
 Version **0.1.5** adds a 3-pass fused mixed-radix top-group NTT, zero-bank-conflict `SWIZ64` coalesced carry kernels, and unified **CUDA 13** builds (Windows CUDA 13.3 + Ubuntu 22.04 CUDA 13.0, **NVIDIA Driver R580+ required**). On an RTX 5090, 1M-digit GFN16 (`1814570323033282^65536+1`) squaring speeds up by **+31.9%** (`0.0641 → 0.0486 ms/sq`). See [release notes](docs/release-v0.1.5.md).
 
+Version **2.1.0** adds **BLS75 cubic-root deterministic primality proofs** for `33.33%–50%` factored `N-1` (**Theorem 5**, `--algorithm bls5`) and `N+1` (**Theorem 17/19**, `--algorithm bls17`/`bls19`, checking both `k=0` and `k=-1` signed discriminants), **additive AST common-factor extraction** (extracting `10^162894` from `10^325798+31622522613*10^162894+1` in 0.08 s and proving the 325,799-digit palindromic prime end-to-end on GPU), `fast_isqrt()`, and expands `--self-test` to **381/381 PASS** (plus `tests/test_bls75_cubic.py` 52/52 PASS, 0 spill/LOCAL/STACK across all 10 release binaries). See [release notes](docs/release-v2.1.0.md).
+
 Version **2.0.0** is a full two-round Roofline/SASS/LOO architectural overhaul: **Balanced-Signed 2.5-Conv** (`g<=23, s<=21`, 2x CRT capacity, `-25%` NTT length at 4M bits, 188M-bit ceiling), **pure 2.0-mont/bit Morrison V-ladder** + **1.0-mont/bit trailing-zero squaring** + fused Lucas subtract + adaptive reserve (`26951!/24341-1` drops from `>120 s` timeout to **`19.70 s`**, **25x** faster than PFGW), **BLS Combined `N-1`/`N+1`** (`--algorithm bls`), **Huffman product trees**, **GPU-resident Miller-Rabin** (`>10x`), 0-`divq` 2-tier host NTT + guard-bit-contracted Newton `divmod`/`pow2_mod` (`>10,000x` `--eval` on Windows zero-GMP), and **0 spill / 0 CALL / 0 compute-sanitizer errors** across all 386 compiled kernels on `sm_86/89/100/120` (**343/343** `--self-test` PASS). See [release notes](docs/release-v2.0.0.md).
 
 Version **0.1.7** adds zero-DIF cached forward-NTT squaring for Morrison/Lucas ladders (+9.4% Morrison), coalesced spectrum loads (+14.8% Pocklington), `sm_count >= 80`-gated RTX 4090/5090 saturation, 4M-limb CPU NTT + `O(D log^2 D)` decimal parsing, and fixes `g >= 22` shift UB. See [release notes](docs/release-v2.0.0.md).
 
 Version **0.1.6** fixes missing `r.evidence` recording in Morrison proof results, caches small-power squaring graphs (`e_sq4/8/16/64`) alongside 4-bit pattern CUDA graphs, and ships portable 4-SM builds for Windows x64 (CUDA 13.3, R580+) and Ubuntu 22.04 Linux x86-64 (CUDA 12.8, `GLIBC 2.34`, static `cudart`/`libstdc++`/`libgcc`, R570+). See [release notes](docs/release-v0.1.6.md).
 
-[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v2.0.0.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
+[Downloads](https://github.com/AstralPrisma/Cuda-Prime-Prover/releases/latest) · [Release notes](docs/release-v2.1.0.md) · [Performance](docs/performance.md) · [Validation](docs/validation.md) · [中文说明](#中文说明)
 
 ## Features
 
 - General integer expression parsing: parentheses, powers, exact division, factorials, primorials, and integer functions.
 - Automatic `N−1` / `N+1` analysis using both expression structure and the expanded integer.
-- Proth, Pocklington, Morrison, strong Miller–Rabin, and Fermat tests, with explicit algorithm selection.
+- Proth, Pocklington, Morrison, BLS75 combined (`N−1`/`N+1`) and cubic-root (Theorems 5, 17/19), strong Miller–Rabin, and Fermat tests, with explicit algorithm selection.
 - Signed helper files containing prime factors as integers **or further expressions**.
 - Exact integer NTT/CRT and Montgomery-fold arithmetic on CUDA; no floating-point FFT rounding threshold.
 - Compact terminal output, cumulative elapsed time, persistent result logs, and JSON evidence export.
@@ -119,13 +121,16 @@ Current limits include intermediate values: 4,194,304 bits per integer, 1 MiB pe
 | `proth` | `N=k*2^s+1`, odd `k<2^s`; proves primality with a suitable witness |
 | `pocklington` | Known prime-factor part `F` of `N−1` satisfies `F²>N`, followed by the required modular-power and gcd tests |
 | `morrison` | Known prime-factor part `F` of `N+1` satisfies `(F−1)²>N`, followed by Lucas-sequence and gcd tests |
+| `bls` | Combined `N−1`/`N+1` BLS75 test when `lcm(F₁, F₂)² > N` |
+| `bls5` | BLS75 Theorem 5 (`N−1` cubic, `33.33%–50%` factored): even `F₁`, `gcd(F₁, R₁)=1`, cubic bound & signed `r²−8s` non-square |
+| `bls17` / `bls19` | BLS75 Theorem 17/19 (`N+1` cubic, `33.33%–50%` factored): even `F₂≥4`, `gcd(F₂, R₂)=1`, two-branch cubic bound & dual `k=0`/`k=-1` discriminants non-square |
 | `mr` | Strong Miller–Rabin; defaults to bases `2,3,5` above 64 bits; uses a deterministic seven-base set within the uint64 range |
 | `fermat` | Fermat test using the configured bases; passing alone gives a PRP result |
 | `prove` | Attempts a proof; a larger candidate that only passes PRP checks is reported as `UNPROVEN` |
 
 Use `--algorithm` to override automatic selection. Small-input and small-factor checks may finish before the requested large-number algorithm. Insufficient proof conditions produce `UNPROVEN`, not a compositeness claim. `--bases` selects the PRP bases.
 
-Automatic selection uses proof thresholds and a heuristic cost estimate. The current implementation does not include full BLS cube-root/combined criteria, APRCL, ECPP, or a dedicated LLR implementation.
+Automatic selection uses proof thresholds and a heuristic cost estimate. The current implementation includes Proth, Pocklington, Morrison, and BLS75 combined + cubic-root (Theorems 5, 17/19) criteria, but does not include APRCL, ECPP, or a dedicated LLR implementation.
 
 | Status | Interpretation |
 | --- | --- |
@@ -206,7 +211,7 @@ Cuda Prime Prover 是面向通用整数表达式的 CUDA PRP 检验与素性证�
 
 通过 `--plan` 查看算法选择依据。`--factors FILE` 的每行采用 `- 因子表达式` 或 `+ 因子表达式`，分别表示 `N−1`、`N+1` 的质因子；大因子可继续用嵌套表达式表示。`--trust-helpers` 显式采用已经独立证明的质数，结果保留 `PRIME_ASSUMING_HELPERS`；`--prove-helpers` 则尝试递归证明。`PRP` 仅表示概率素性检验通过。
 
-默认终端输出简短摘要，完整结果写入当前目录的 `logs/CudaPrimeProver.log`。`--output-cert FILE` 单独导出完整 JSON 证据，已有文件不覆盖；`--json` 可恢复完整标准输出。进度包含累计运行时间和当前阶段 ETA。此版本尚无完整 BLS、断点续算或独立证书验证器。
+默认终端输出简短摘要，完整结果写入当前目录的 `logs/CudaPrimeProver.log`。`--output-cert FILE` 单独导出完整 JSON 证据，已有文件不覆盖；`--json` 可恢复完整标准输出。进度包含累计运行时间和当前阶段 ETA。2.1.0 已补齐 BLS75 联合及立方根（Theorem 5 / 17 / 19）确定性证明与加减表达式公因式提取；暂不含 APRCL/ECPP、断点续算或独立证书验证器。
 
 ## License
 

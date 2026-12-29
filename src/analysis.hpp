@@ -59,7 +59,110 @@ struct Side {
   Z value, F = 1, remainder;
   std::vector<Factor> factors;
   bool sufficient = false, complete = false, budget_exhausted = false;
+  bool cubic_sufficient = false;
+  size_t cubic_factors_needed = 0;
 };
+
+// Fast O(n log n) exact floor(sqrt(x)) for arbitrary-precision non-negative Z.
+inline Z fast_isqrt(const Z &x) {
+  if (x <= 0)
+    return Z(0);
+#ifdef CPPPROVER_USE_GMP
+  if (bits(x) >= 2048u) {
+    mpz_t zx, zr;
+    mpz_init(zx);
+    mpz_init(zr);
+    fast_bigmul::cpp_int_to_mpz(x, zx);
+    mpz_sqrt(zr, zx);
+    Z r = fast_bigmul::mpz_to_cpp_int(zr);
+    mpz_clear(zx);
+    mpz_clear(zr);
+    return r;
+  }
+#endif
+  const unsigned bx = bits(x);
+  if (bx <= 4096u)
+    return boost::multiprecision::sqrt(x);
+  unsigned sh = (bx > 60u) ? ((bx - 60u) & ~1u) : 0u;
+  uint64_t top = (x >> sh).convert_to<uint64_t>();
+  uint64_t y64 = static_cast<uint64_t>(std::sqrt(static_cast<double>(top)));
+  while ((y64 + 1ull) <= 0xFFFFFFFFull && (y64 + 1ull) * (y64 + 1ull) <= top)
+    ++y64;
+  while (y64 * y64 > top)
+    --y64;
+  if (y64 == 0ull)
+    y64 = 1ull;
+  unsigned cur_prec = 28u;
+  Z z = Z(y64);
+  while (sh > 0u) {
+    unsigned step = std::min<unsigned>(sh, (cur_prec - 2u) * 2u);
+    step &= ~1u;
+    if (step == 0u)
+      step = sh;
+    sh -= step;
+    z <<= (step / 2u);
+    Z x_hi = (sh > 0u) ? Z(x >> sh) : x;
+    Z q, r;
+    fast_divmod(x_hi, z, q, r);
+    z = (z + q) >> 1;
+    cur_prec += step / 2u;
+  }
+  // Guarantee z >= floor(sqrt(x)) via one full-width AM-GM Newton step, then descend monotonically.
+  {
+    Z q, r;
+    fast_divmod(x, z, q, r);
+    z = (z + q) >> 1;
+  }
+  for (;;) {
+    Z q, r;
+    fast_divmod(x, z, q, r);
+    Z next = (z + q) >> 1;
+    if (next >= z)
+      break;
+    z = std::move(next);
+  }
+  while (fast_sqr(z) > x)
+    --z;
+  while (fast_sqr(z + 1) <= x)
+    ++z;
+  return z;
+}
+
+// Exact test whether signed big integer x is a perfect square.
+// Rejects >99% of non-squares in O(1)/zero-copy mod-64 & mod-315 QR filters before calling fast_isqrt.
+inline bool is_perfect_square(const Z &x, Z *root_out = nullptr) {
+  if (x < 0)
+    return false;
+  if (x == 0) {
+    if (root_out)
+      *root_out = 0;
+    return true;
+  }
+  const uint32_t low64 = static_cast<uint32_t>(x.backend().limbs()[0] & 63u);
+  constexpr uint64_t QR64_MASK =
+      (1ull << 0) | (1ull << 1) | (1ull << 4) | (1ull << 9) |
+      (1ull << 16) | (1ull << 17) | (1ull << 25) | (1ull << 33) |
+      (1ull << 36) | (1ull << 41) | (1ull << 49) | (1ull << 57);
+  if (((QR64_MASK >> low64) & 1ull) == 0ull)
+    return false;
+  const uint64_t r315 = fast_bigmul::mod_u64_abs(x, 315ull);
+  const uint64_t r9 = r315 % 9ull;
+  if (r9 != 0ull && r9 != 1ull && r9 != 4ull && r9 != 7ull)
+    return false;
+  const uint64_t r5 = r315 % 5ull;
+  if (r5 != 0ull && r5 != 1ull && r5 != 4ull)
+    return false;
+  const uint64_t r7 = r315 % 7ull;
+  if (r7 != 0ull && r7 != 1ull && r7 != 2ull && r7 != 4ull)
+    return false;
+  Z rt = fast_isqrt(x);
+  if (fast_sqr(rt) == x) {
+    if (root_out)
+      *root_out = std::move(rt);
+    return true;
+  }
+  return false;
+}
 
 inline Z powz(const Z &b, unsigned e) {
   return fast_bigmul::powz_fast(b, e);
@@ -226,6 +329,550 @@ inline bool factor_structure(const Tree &t, SmallFactorMap &out) {
   return true;
 }
 
+inline void flatten_additive_terms(const Tree &t, int sgn,
+                                   std::vector<std::pair<int, Tree>> &out) {
+  if (t->op == "+") {
+    flatten_additive_terms(t->args[0], sgn, out);
+    flatten_additive_terms(t->args[1], sgn, out);
+  } else if (t->op == "-") {
+    flatten_additive_terms(t->args[0], sgn, out);
+    flatten_additive_terms(t->args[1], -sgn, out);
+  } else if (t->op == "neg") {
+    flatten_additive_terms(t->args[0], -sgn, out);
+  } else {
+    out.push_back({sgn, t});
+  }
+}
+
+// Best-effort partial extractor of proven uint64 prime powers dividing |t->v|.
+// Unlike factor_structure(), this succeeds even when a multiplicative coefficient is >64 bits
+// (e.g. C*10^162894 where C is 80+ bits, or nested additive expressions).
+// Every returned key q is guaranteed prime64(q) and e > 0; caller still verifies exact rem == 0!
+inline void extract_known_small_factors(const Tree &t, SmallFactorMap &out,
+                                        unsigned depth = 0) {
+  if (!t || t->v == 0 || depth > 64u)
+    return;
+  Z value = t->v < 0 ? Z(-t->v) : t->v;
+  if (value == 1)
+    return;
+  if (t->op == "neg") {
+    extract_known_small_factors(t->args[0], out, depth + 1u);
+    return;
+  }
+  if (t->op == "*") {
+    SmallFactorMap left, right;
+    extract_known_small_factors(t->args[0], left, depth + 1u);
+    extract_known_small_factors(t->args[1], right, depth + 1u);
+    for (auto [q, e] : left)
+      out[q] += e;
+    for (auto [q, e] : right)
+      out[q] += e;
+    return;
+  }
+  if (t->op == "/") {
+    SmallFactorMap denom;
+    if (!factor_structure(t->args[1], denom))
+      return;
+    SmallFactorMap num;
+    extract_known_small_factors(t->args[0], num, depth + 1u);
+    for (auto [q, e] : denom) {
+      auto it = num.find(q);
+      if (it != num.end())
+        it->second -= e;
+    }
+    for (auto [q, e] : num)
+      if (e > 0)
+        out[q] += e;
+    return;
+  }
+  if (t->op == "^" || t->op == "pow") {
+    if (t->args[1]->v <= 0 || t->args[1]->v > 33554432)
+      return;
+    SmallFactorMap base;
+    extract_known_small_factors(t->args[0], base, depth + 1u);
+    const uint64_t exp = t->args[1]->v.convert_to<uint64_t>();
+    for (auto [q, e] : base) {
+      if (e > 0 && static_cast<uint64_t>(e) <= 33554432ull / exp)
+        out[q] += e * static_cast<int64_t>(exp);
+    }
+    return;
+  }
+  if (t->op == "!" || t->op == "#") {
+    SmallFactorMap exact;
+    if (factor_structure(t, exact)) {
+      for (auto [q, e] : exact)
+        if (e > 0)
+          out[q] += e;
+    }
+    return;
+  }
+  if (t->op == "+" || t->op == "-") {
+    std::vector<std::pair<int, Tree>> terms;
+    flatten_additive_terms(t, 1, terms);
+    bool have = false;
+    SmallFactorMap common;
+    for (const auto &item : terms) {
+      if (item.second->v == 0)
+        continue;
+      SmallFactorMap cur;
+      extract_known_small_factors(item.second, cur, depth + 1u);
+      if (!have) {
+        common = std::move(cur);
+        have = true;
+      } else {
+        for (auto it = common.begin(); it != common.end();) {
+          auto jt = cur.find(it->first);
+          if (jt == cur.end() || jt->second <= 0) {
+            it = common.erase(it);
+          } else {
+            it->second = std::min(it->second, jt->second);
+            ++it;
+          }
+        }
+      }
+      if (common.empty())
+        break;
+    }
+    for (auto [q, e] : common)
+      if (e > 0)
+        out[q] += e;
+    return;
+  }
+  if (bits(value) <= 64u) {
+    SmallFactorMap exact;
+    if (factor_structure(t, exact)) {
+      for (auto [q, e] : exact)
+        if (e > 0)
+          out[q] += e;
+    }
+    return;
+  }
+  if (bits(value) <= 4096u) {
+    unsigned tz = boost::multiprecision::lsb(value);
+    if (tz > 0u) {
+      out[2] += static_cast<int64_t>(tz);
+      value >>= tz;
+    }
+    const auto &ps = small_primes();
+    for (const auto &batch : small_prime_batches()) {
+      if (value <= 1)
+        break;
+      const uint64_t rem_b = fast_bigmul::mod_u64_abs(value, batch.prod);
+      const uint64_t g =
+          (rem_b == 0ull) ? batch.prod : fast_bigmul::gcd_u64(rem_b, batch.prod);
+      if (g > 1ull) {
+        for (uint16_t idx = batch.begin; idx < batch.end && value > 1; ++idx) {
+          if (g % ps[idx] == 0ull) {
+            Z qp, qr;
+            while (value > 1 && fast_bigmul::mod_u64_abs(value, ps[idx]) == 0ull) {
+              fast_divmod(value, Z(ps[idx]), qp, qr);
+              value = std::move(qp);
+              ++out[ps[idx]];
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// Check gcd(F, R) == 1 in O(|factors|) when F = prod q_i^{e_i} with prime q_i.
+inline bool is_coprime_to_primes(const Z &R, const std::vector<Factor> &fs) {
+  if (R <= 0)
+    return false;
+  for (const auto &f : fs) {
+    if (f.q < 2 || f.exponent == 0)
+      return false;
+    if (f.q == 2) {
+      if ((R & 1) == 0)
+        return false;
+    } else if (bits(f.q) <= 32u) {
+      if (fast_bigmul::mod_u64_abs(R, f.q.convert_to<uint32_t>()) == 0ull)
+        return false;
+    } else {
+      Z quo, rem;
+      fast_divmod(R, f.q, quo, rem);
+      if (rem == 0)
+        return false;
+    }
+  }
+  return true;
+}
+
+// ==================== BLS75 Theorem 5 (N-1 Cubic-Root Criterion) ====================
+// Brillhart-Lehmer-Selfridge (1975), Theorem 5 (Math. Comp. 29 (1975), p. 623):
+// Let N >= 3 be odd, N - 1 = F1 * R1 with:
+//   (1) F1 >= 2 EVEN (2 | F1), completely factored into proven (or assumed) prime powers;
+//   (2) gcd(F1, R1) == 1 (every chosen prime q brings its FULL valuation q^{v_q(N-1)}, so R1 is ODD);
+//   (3) Each prime q | F1 has witness a_q with a_q^(N-1) == 1 (mod N) and gcd(a_q^((N-1)/q) - 1, N) == 1;
+//   (4) B1 >= 1 (default B1 = 1: vacuous since every prime p|N with p==1 (mod F1) has p >= F1+1;
+//       if B1 > 1, requires every prime p|N to satisfy p >= B1*F1 + 1);
+//   (5) Write R1 = 2 * F1 * s + r with 0 <= r < 2 * F1 (r is ODD since R1 is odd);
+//   (6) Strict upper bound: N < (B1 * F1 + 1) * (2 * F1^2 + (r - B1) * F1 + 1);
+//   (7) Either s == 0, OR (s > 0 and signed Delta = r^2 - 8*s is NOT a perfect square).
+// Then N is deterministically PRIME. If s > 0 and Delta = t^2 is a perfect square,
+// then d = ((r - t)/2) * F1 + 1 satisfies 1 < d < N and d | N (deterministically COMPOSITE).
+struct Bls5Eval {
+  bool valid_preconditions = false;
+  bool bound_ok = false;
+  bool disc_is_square = false;
+  bool sufficient = false;
+  Z R1 = 0, s = 0, r = 0, delta = 0, B1 = 1;
+  Z algebraic_factor = 0;
+};
+
+inline Bls5Eval eval_bls5(const Z &n, const Z &F1, const Z &B1 = 1,
+                          const std::vector<Factor> *known_factors = nullptr,
+                          bool check_discriminant = true) {
+  Bls5Eval out;
+  out.B1 = B1;
+  if (n < 3 || (n & 1) == 0 || F1 < 2 || (F1 & 1) != 0 || B1 < 1)
+    return out;
+  const Z nm1 = n - 1;
+  Z rem;
+  fast_divmod(nm1, F1, out.R1, rem);
+  if (rem != 0 || out.R1 < 1 || (out.R1 & 1) == 0)
+    return out;
+  if (known_factors) {
+    if (!is_coprime_to_primes(out.R1, *known_factors))
+      return out;
+  } else {
+    if (gcd(F1, out.R1) != 1)
+      return out;
+  }
+  out.valid_preconditions = true;
+
+  const Z twoF1 = F1 << 1;
+  fast_divmod(out.R1, twoF1, out.s, out.r);
+  // Fast bit-length pre-filter before exact big-int bound multiplication:
+  // (B1*F1 + 1)*(2*F1^2 + (r - B1)*F1 + 1) < (2*B1*F1)*(4*F1^2) = 8*B1*F1^3
+  if (3ull * bits(F1) + bits(B1) + 4ull < bits(n)) {
+    out.bound_ok = false;
+    return out;
+  }
+  const Z term1 = fast_mul(B1, F1) + 1;
+  const Z f1_sq2 = fast_sqr(F1) << 1;
+  const Z r_minus_b = out.r - B1;
+  const Z term2 = f1_sq2 + fast_mul(r_minus_b, F1) + 1;
+  if (term2 <= 0) {
+    out.bound_ok = false;
+    return out;
+  }
+  const Z bound = fast_mul(term1, term2);
+  out.bound_ok = (n < bound);
+  if (!out.bound_ok)
+    return out;
+
+  if (check_discriminant) {
+    out.delta = fast_sqr(out.r) - (out.s << 3);
+    if (out.s > 0 && out.delta >= 0) {
+      Z t;
+      if (is_perfect_square(out.delta, &t)) {
+        out.disc_is_square = true;
+        if (out.r > t && ((out.r - t) & 1) == 0) {
+          Z d1 = fast_mul((out.r - t) >> 1, F1) + 1;
+          if (d1 > 1 && d1 < n) {
+            Z qchk, rchk;
+            fast_divmod(n, d1, qchk, rchk);
+            if (rchk == 0)
+              out.algebraic_factor = std::move(d1);
+          }
+        }
+      }
+    }
+    out.sufficient = !out.disc_is_square;
+  } else {
+    out.sufficient = true;
+  }
+  return out;
+}
+
+// ==================== BLS75 Theorem 17 / 19 (N+1 Cubic-Root Criterion) ====================
+// Brillhart-Lehmer-Selfridge (1975), Theorems 17 & 19 (Math. Comp. 29 (1975), pp. 631-632),
+// strengthened with BOTH signed remainder branches (k = 0 and k = -1) so the full 2*F2^3 bound
+// holds uniformly for ALL r in [1, 2*F2 - 1] (including r ~ 2*F2 such as 10^(2m) - C*10^(m-r) - 1):
+// Let N >= 5 be odd, N + 1 = F2 * R2 with:
+//   (1) F2 >= 4 EVEN (2 | F2), completely factored into proven (or assumed) prime powers;
+//   (2) gcd(F2, R2) == 1 (every chosen prime q brings its FULL valuation q^{v_q(N+1)}, so R2 is ODD);
+//   (3) Single Lucas sequence (P, Q) with D = P^2 - 4*Q satisfies gcd(2*Q*D, N) == 1,
+//       Jacobi(D, N) == -1, U_{N+1}(P, Q) == 0 (mod N), and gcd(U_{(N+1)/q}(P, Q), N) == 1 for all q | F2;
+//       (Thus every divisor d | N satisfies d == Jacobi(D, d) (mod F2), and any N = d1 * d2 has
+//        d1 = a*F2 - 1, d2 = b*F2 + 1 with a, b >= B2 and a - b odd, hence a*b even.)
+//   (4) B2 >= 1 (default B2 = 1: vacuous since F2 >= 4 and every odd prime p | N has p >= 3,
+//       p == +-1 (mod F2) => p >= F2 - 1, so a >= 1 and b >= 1);
+//   (5) Write R2 = 2 * F2 * s + r with 1 <= r < 2 * F2 (r is ODD since R2 is odd);
+//   (6) Strict upper bound covering BOTH k >= 1 and k <= -2:
+//         N < min( (B2*F2 + 1) * (2*F2^2 + (B2 + r)*F2 - 1),
+//                  (B2*F2 - 1) * (4*F2^2 + (B2 - r)*F2 + 1) );
+//   (7) Discriminant k =  0: s == 0, OR Delta_plus  = r^2 + 8*s is NOT a perfect square;
+//   (8) Discriminant k = -1:            Delta_minus = (2*F2 - r)^2 + 8*(s + 1) is NOT a perfect square.
+// Then N is deterministically PRIME. If either discriminant equals t^2 (with s > 0 for k = 0),
+// then d1 = a*F2 - 1 satisfies 1 < d1 < N and d1 | N (deterministically COMPOSITE).
+struct Bls19Eval {
+  bool valid_preconditions = false;
+  bool bound_ok = false;
+  bool disc_plus_is_square = false;
+  bool disc_minus_is_square = false;
+  bool sufficient = false;
+  Z R2 = 0, s = 0, r = 0, delta_plus = 0, delta_minus = 0, B2 = 1;
+  Z algebraic_factor = 0;
+};
+
+inline Bls19Eval eval_bls19(const Z &n, const Z &F2, const Z &B2 = 1,
+                            const std::vector<Factor> *known_factors = nullptr,
+                            bool check_discriminant = true) {
+  Bls19Eval out;
+  out.B2 = B2;
+  if (n < 5 || (n & 1) == 0 || F2 < 4 || (F2 & 1) != 0 || B2 < 1)
+    return out;
+  const Z np1 = n + 1;
+  Z rem;
+  fast_divmod(np1, F2, out.R2, rem);
+  if (rem != 0 || out.R2 < 1 || (out.R2 & 1) == 0)
+    return out;
+  if (known_factors) {
+    if (!is_coprime_to_primes(out.R2, *known_factors))
+      return out;
+  } else {
+    if (gcd(F2, out.R2) != 1)
+      return out;
+  }
+  out.valid_preconditions = true;
+
+  const Z twoF2 = F2 << 1;
+  fast_divmod(out.R2, twoF2, out.s, out.r);
+  if (3ull * bits(F2) + bits(B2) + 4ull < bits(n)) {
+    out.bound_ok = false;
+    return out;
+  }
+  const Z b2f2 = fast_mul(B2, F2);
+  const Z f2_sq = fast_sqr(F2);
+  const Z t_pos_2 = (f2_sq << 1) + fast_mul(B2 + out.r, F2) - 1;
+  const Z t_neg_2 = (f2_sq << 2) + fast_mul(B2 - out.r, F2) + 1;
+  if (b2f2 <= 1 || t_pos_2 <= 0 || t_neg_2 <= 0) {
+    out.bound_ok = false;
+    return out;
+  }
+  const Z bound_pos = fast_mul(b2f2 + 1, t_pos_2);
+  const Z bound_neg = fast_mul(b2f2 - 1, t_neg_2);
+  const Z bound = (bound_pos < bound_neg) ? bound_pos : bound_neg;
+  out.bound_ok = (n < bound);
+  if (!out.bound_ok)
+    return out;
+
+  if (check_discriminant) {
+    out.delta_plus = fast_sqr(out.r) + (out.s << 3);
+    if (out.s > 0) {
+      Z t;
+      if (is_perfect_square(out.delta_plus, &t)) {
+        out.disc_plus_is_square = true;
+        if (t > out.r && ((t + out.r) & 1) == 0) {
+          Z a = (t + out.r) >> 1;
+          Z d1 = fast_mul(a, F2) - 1;
+          if (d1 > 1 && d1 < n) {
+            Z qchk, rchk;
+            fast_divmod(n, d1, qchk, rchk);
+            if (rchk == 0)
+              out.algebraic_factor = std::move(d1);
+          }
+        }
+      }
+    }
+    const Z r_comp = twoF2 - out.r;
+    out.delta_minus = fast_sqr(r_comp) + ((out.s + 1) << 3);
+    {
+      Z t;
+      if (is_perfect_square(out.delta_minus, &t)) {
+        out.disc_minus_is_square = true;
+        if (out.algebraic_factor == 0 && t > r_comp && ((t - r_comp) & 1) == 0) {
+          Z a = (t - r_comp) >> 1;
+          Z d1 = fast_mul(a, F2) - 1;
+          if (d1 > 1 && d1 < n) {
+            Z qchk, rchk;
+            fast_divmod(n, d1, qchk, rchk);
+            if (rchk == 0)
+              out.algebraic_factor = std::move(d1);
+          }
+        }
+      }
+    }
+    out.sufficient = !out.disc_plus_is_square && !out.disc_minus_is_square;
+  } else {
+    out.sufficient = true;
+  }
+  return out;
+}
+
+// Fast bound-only check for BLS75 Theorem 17/19 (used inside Morrison same-sequence accumulation;
+// caller MUST still run full eval_bls19() with coprimality + both discriminants before claiming PRIME).
+inline bool bls19_bound_only(const Z &n, const Z &F2, const Z &B2 = 1) {
+  if (n < 5 || (n & 1) == 0 || F2 < 4 || (F2 & 1) != 0 || B2 < 1)
+    return false;
+  if (3ull * bits(F2) + bits(B2) + 4ull < bits(n))
+    return false;
+  Z R2, rem;
+  fast_divmod(n + 1, F2, R2, rem);
+  if (rem != 0 || R2 < 1 || (R2 & 1) == 0)
+    return false;
+  Z s, r;
+  fast_divmod(R2, F2 << 1, s, r);
+  const Z b2f2 = fast_mul(B2, F2);
+  const Z f2_sq = fast_sqr(F2);
+  const Z t_pos_2 = (f2_sq << 1) + fast_mul(B2 + r, F2) - 1;
+  const Z t_neg_2 = (f2_sq << 2) + fast_mul(B2 - r, F2) + 1;
+  if (b2f2 <= 1 || t_pos_2 <= 0 || t_neg_2 <= 0)
+    return false;
+  const Z bound_pos = fast_mul(b2f2 + 1, t_pos_2);
+  const Z bound_neg = fast_mul(b2f2 - 1, t_neg_2);
+  const Z bound = (bound_pos < bound_neg) ? bound_pos : bound_neg;
+  return n < bound;
+}
+
+// Check if a prime factor f in Side s carries its full valuation in s.value (so gcd(f.q^e, s.value/f.q^e) == 1).
+inline bool is_unitary_in_side(const Side &s, const Factor &f) {
+  if (f.q < 2 || f.exponent == 0)
+    return false;
+  if (f.q == 2)
+    return (s.remainder & 1) != 0;
+  if (bits(f.q) <= 32u)
+    return fast_bigmul::mod_u64_abs(s.remainder, f.q.convert_to<uint32_t>()) != 0ull;
+  Z q, r;
+  fast_divmod(s.remainder, f.q, q, r);
+  return r != 0;
+}
+
+struct Bls5Subset {
+  std::vector<Factor> factors;
+  Z F = 1;
+  Bls5Eval eval;
+};
+
+// Minimal factor subset selector for BLS75 Theorem 5 (N-1 cubic):
+// Always includes full 2^{v_2(N-1)} to guarantee F1 even and gcd(F1, R1) == 1,
+// then greedily merges largest unitary proven/assumed odd factors until bound_ok holds.
+inline Bls5Subset select_bls5_subset(const Side &s, const Z &n, const Z &B1 = 1) {
+  Bls5Subset res;
+  if (n < 3 || (n & 1) == 0)
+    return res;
+  bool found2 = false;
+  Factor f2;
+  std::vector<Factor> odds;
+  std::set<Z> seen;
+  for (const auto &f : s.factors) {
+    if (!(f.proven || f.assumed))
+      continue;
+    if (!is_unitary_in_side(s, f))
+      continue;
+    if (!seen.insert(f.q).second)
+      continue;
+    if (f.q == 2) {
+      f2 = f;
+      found2 = true;
+    } else {
+      odds.push_back(f);
+    }
+  }
+  if (!found2)
+    return res;
+  std::sort(odds.begin(), odds.end(), [](const Factor &a, const Factor &b) {
+    return factor_weight_bits(a) > factor_weight_bits(b);
+  });
+
+  res.factors.push_back(f2);
+  res.F = Z(1) << f2.exponent;
+  res.eval = eval_bls5(n, res.F, B1, &res.factors, true);
+  if (res.eval.bound_ok && (res.eval.sufficient || res.eval.algebraic_factor > 1))
+    return res;
+
+  for (const auto &f : odds) {
+    res.factors.push_back(f);
+    res.F = fast_mul(res.F, powz(f.q, f.exponent));
+    res.eval = eval_bls5(n, res.F, B1, &res.factors, true);
+    if (res.eval.bound_ok && (res.eval.sufficient || res.eval.algebraic_factor > 1))
+      return res;
+  }
+  return res;
+}
+
+struct Bls19Subset {
+  std::vector<Factor> factors;
+  Z F = 1;
+  Bls19Eval eval;
+};
+
+// Minimal factor subset selector for BLS75 Theorem 17/19 (N+1 cubic):
+// Always includes full 2^{v_2(N+1)} to guarantee F2 even and gcd(F2, R2) == 1,
+// then greedily merges largest unitary proven/assumed odd factors until bound_ok holds.
+inline Bls19Subset select_bls19_subset(const Side &s, const Z &n, const Z &B2 = 1) {
+  Bls19Subset res;
+  if (n < 5 || (n & 1) == 0)
+    return res;
+  bool found2 = false;
+  Factor f2;
+  std::vector<Factor> odds;
+  std::set<Z> seen;
+  for (const auto &f : s.factors) {
+    if (!(f.proven || f.assumed))
+      continue;
+    if (!is_unitary_in_side(s, f))
+      continue;
+    if (!seen.insert(f.q).second)
+      continue;
+    if (f.q == 2) {
+      f2 = f;
+      found2 = true;
+    } else {
+      odds.push_back(f);
+    }
+  }
+  if (!found2)
+    return res;
+  std::sort(odds.begin(), odds.end(), [](const Factor &a, const Factor &b) {
+    return factor_weight_bits(a) > factor_weight_bits(b);
+  });
+
+  res.factors.push_back(f2);
+  res.F = Z(1) << f2.exponent;
+  if (res.F >= 4) {
+    res.eval = eval_bls19(n, res.F, B2, &res.factors, true);
+    if (res.eval.bound_ok && (res.eval.sufficient || res.eval.algebraic_factor > 1))
+      return res;
+  }
+
+  for (const auto &f : odds) {
+    res.factors.push_back(f);
+    res.F = fast_mul(res.F, powz(f.q, f.exponent));
+    if (res.F >= 4) {
+      res.eval = eval_bls19(n, res.F, B2, &res.factors, true);
+      if (res.eval.bound_ok && (res.eval.sufficient || res.eval.algebraic_factor > 1))
+        return res;
+    }
+  }
+  return res;
+}
+
+inline void update_side_cubic(Side &s, const Z &n, int sign) {
+  s.cubic_sufficient = false;
+  s.cubic_factors_needed = 0;
+  if (n < 3 || (n & 1) == 0 || s.F < 2)
+    return;
+  if (3ull * bits(s.F) + 4ull < bits(n))
+    return;
+  if (sign == -1) {
+    auto sub = select_bls5_subset(s, n, 1);
+    if (sub.eval.bound_ok && (sub.eval.sufficient || sub.eval.algebraic_factor > 1)) {
+      s.cubic_sufficient = true;
+      s.cubic_factors_needed = sub.factors.size();
+    }
+  } else if (sign == 1) {
+    auto sub = select_bls19_subset(s, n, 1);
+    if (sub.eval.bound_ok && (sub.eval.sufficient || sub.eval.algebraic_factor > 1)) {
+      s.cubic_sufficient = true;
+      s.cubic_factors_needed = sub.factors.size();
+    }
+  }
+}
+
 inline Z balanced_product(const std::vector<Z> &values, size_t begin,
                           size_t end) {
   if (begin == end)
@@ -286,8 +933,6 @@ inline Side analyze_side(const Tree &t, int sign,
   }
   if (sign == 1 && t->op == "-" && t->args[1]->v == 1)
     source = t->args[0];
-  if (source)
-    collect(source, candidates);
   candidates.insert(candidates.end(), hints.begin(), hints.end());
 
   auto remove = [&](const Z &q, Tree tree = {}, bool helper = false) {
@@ -429,9 +1074,143 @@ inline Side analyze_side(const Tree &t, int sign,
       s.complete = true;
       s.sufficient = sign == -1 ? fast_bigmul::sq_gt(s.F, t->v)
                                 : fast_bigmul::sq_gt(s.F - 1, t->v);
+      update_side_cubic(s, t->v, sign);
       return s;
     }
   }
+
+  // Additive AST common-factor extraction (e.g. 10^325798 + 31622522613*10^162894 + 1,
+  // 10^2718281 - 5*10^1631138 - 5*10^1087142 - 1, or 1 + 10^2000 + C*10^997):
+  // Flatten top-level +/- terms of N +/- 1, extract proven small prime powers per term,
+  // take per-prime min exponent, verify ONE exact fast_divmod(rem == 0), and strip any
+  // residual valuation of those primes from the reduced remainder.
+  bool extracted_common_factor = false;
+  {
+    std::vector<std::pair<int, Tree>> add_terms;
+    if (source && (source->op == "+" || source->op == "-")) {
+      flatten_additive_terms(source, 1, add_terms);
+    } else if (!source && (t->op == "+" || t->op == "-")) {
+      std::vector<std::pair<int, Tree>> all_terms;
+      flatten_additive_terms(t, 1, all_terms);
+      bool cancelled_one = false;
+      for (auto &item : all_terms) {
+        if (!cancelled_one &&
+            ((sign == -1 && ((item.first == 1 && item.second->v == 1) ||
+                             (item.first == -1 && item.second->v == -1))) ||
+             (sign == 1 && ((item.first == -1 && item.second->v == 1) ||
+                            (item.first == 1 && item.second->v == -1))))) {
+          cancelled_one = true;
+          continue;
+        }
+        add_terms.push_back(std::move(item));
+      }
+      if (!cancelled_one)
+        add_terms.clear();
+    }
+    if (!add_terms.empty()) {
+      bool have = false;
+      SmallFactorMap common;
+      for (const auto &item : add_terms) {
+        if (item.second->v == 0)
+          continue;
+        SmallFactorMap cur;
+        extract_known_small_factors(item.second, cur);
+        if (!have) {
+          common = std::move(cur);
+          have = true;
+        } else {
+          for (auto it = common.begin(); it != common.end();) {
+            auto jt = cur.find(it->first);
+            if (jt == cur.end() || jt->second <= 0) {
+              it = common.erase(it);
+            } else {
+              it->second = std::min(it->second, jt->second);
+              ++it;
+            }
+          }
+        }
+        if (common.empty())
+          break;
+      }
+      std::set<Z> already_factors;
+      for (const auto &f : s.factors)
+        already_factors.insert(f.q);
+      std::vector<std::pair<uint64_t, unsigned>> usable_common;
+      std::vector<Z> odd_powers;
+      uint64_t pow2_e = 0;
+      for (auto [q, e] : common) {
+        if (q < 2 || e <= 0 || e > 33554432)
+          continue;
+        Z zq(q);
+        if (already_factors.count(zq) || !prime64(zq))
+          continue;
+        usable_common.push_back({q, static_cast<unsigned>(e)});
+        if (q == 2)
+          pow2_e = static_cast<uint64_t>(e);
+        else
+          odd_powers.push_back(powz(zq, static_cast<unsigned>(e)));
+      }
+      if (!usable_common.empty()) {
+        Z G = balanced_product(odd_powers, 0, odd_powers.size());
+        if (pow2_e > 0)
+          G <<= static_cast<unsigned>(pow2_e);
+        if (G > 1 && G <= s.remainder) {
+          Z quo, rem;
+          fast_divmod(s.remainder, G, quo, rem);
+          if (rem == 0) {
+            s.remainder = std::move(quo);
+            extracted_common_factor = true;
+            for (auto [q, e_base] : usable_common) {
+              unsigned e_tot = e_base;
+              Z zq(q);
+              if (q == 2) {
+                if (s.remainder > 1 && (s.remainder & 1) == 0) {
+                  unsigned extra = boost::multiprecision::lsb(s.remainder);
+                  s.remainder >>= extra;
+                  e_tot += extra;
+                }
+              } else if (s.remainder >= zq &&
+                         fast_bigmul::mod_u64_abs(s.remainder, q) == 0ull) {
+                // Strip any residual valuation of q from the sum (typically 1-2 extra powers!)
+                std::vector<std::pair<Z, unsigned>> powers;
+                Z block = zq;
+                unsigned step = 1;
+                Z rq, rr;
+                while (block <= s.remainder) {
+                  fast_divmod(s.remainder, block, rq, rr);
+                  if (rr != 0)
+                    break;
+                  s.remainder = std::move(rq);
+                  e_tot += step;
+                  powers.push_back({block, step});
+                  if (bits(block) * 2 - 1 > bits(s.remainder))
+                    break;
+                  block = fast_sqr(block);
+                  step *= 2;
+                }
+                for (auto it = powers.rbegin(); it != powers.rend(); ++it) {
+                  if (it->first <= s.remainder) {
+                    fast_divmod(s.remainder, it->first, rq, rr);
+                    if (rr == 0) {
+                      s.remainder = std::move(rq);
+                      e_tot += it->second;
+                    }
+                  }
+                }
+              }
+              s.factors.push_back({zq, e_tot, true, {}, false, false});
+              if (q == 2)
+                s.F <<= e_tot;
+              else
+                s.F = fast_mul(s.F, powz(zq, e_tot));
+            }
+          }
+        }
+      }
+    }
+  }
+  if (source && !extracted_common_factor)
+    collect(source, candidates);
 
   // Ultra-fast batched zero-copy limb-scan trial division by all primes <= 10000!
   if (s.remainder > 1 && (s.remainder & 1) == 0) {
@@ -503,6 +1282,7 @@ inline Side analyze_side(const Tree &t, int sign,
   s.complete = (s.F == s.value);
   s.sufficient = sign == -1 ? fast_bigmul::sq_gt(s.F, t->v)
                             : fast_bigmul::sq_gt(s.F - 1, t->v);
+  update_side_cubic(s, t->v, sign);
   return s;
 }
 
@@ -531,7 +1311,8 @@ inline bool bls_combined_sufficient(const Z &F1, const Z &F2, const Z &n) {
 inline Plan analyze(const Tree &t, const std::vector<Tree> &hints = {},
                     const std::vector<Helper> &helpers = {}, bool trust = false,
                     unsigned budget_ms = 2000, bool prove_helpers = false,
-                    bool need_both_sides = true) {
+                    bool need_both_sides = true,
+                    bool allow_proth_shortcut = true) {
   Plan p;
   if (t->v < 3 || (t->v & 1) == 0) {
     if (need_both_sides) {
@@ -545,15 +1326,19 @@ inline Plan analyze(const Tree &t, const std::vector<Tree> &hints = {},
   unsigned s = boost::multiprecision::lsb(nm1);
   Z k = nm1 >> s;
   const bool is_proth = (bits(k) <= s);
-  if (is_proth && !need_both_sides) {
+  if (is_proth && !need_both_sides && allow_proth_shortcut) {
     p.choice = "proth";
     return p;
   }
   p.minus = analyze_side(t, -1, hints, helpers, trust, budget_ms);
-  if (!need_both_sides && p.minus.sufficient && !is_proth) {
-    // Only bother analyzing N+1 if N-1 has many factors (> 3) where Morrison could be cheaper
-    if (p.minus.factors.size() <= 3) {
+  if (!need_both_sides && !is_proth) {
+    if (p.minus.sufficient && p.minus.factors.size() <= 3) {
       p.choice = "pocklington";
+      return p;
+    }
+    if (!p.minus.sufficient && p.minus.cubic_sufficient &&
+        p.minus.cubic_factors_needed <= 3) {
+      p.choice = "bls5";
       return p;
     }
   }
@@ -568,6 +1353,14 @@ inline Plan analyze(const Tree &t, const std::vector<Tree> &hints = {},
     p.choice = "pocklington";
   else if (p.plus.sufficient)
     p.choice = "morrison";
+  else if (p.minus.cubic_sufficient && p.plus.cubic_sufficient)
+    p.choice = p.minus.cubic_factors_needed <= 3 * p.plus.cubic_factors_needed
+                   ? "bls5"
+                   : "bls19";
+  else if (p.minus.cubic_sufficient)
+    p.choice = "bls5";
+  else if (p.plus.cubic_sufficient)
+    p.choice = "bls19";
   else if (bls_combined_sufficient(p.minus.F, p.plus.F, t->v))
     p.choice = "bls";
   else {
@@ -591,6 +1384,34 @@ inline Plan analyze(const Tree &t, const std::vector<Tree> &hints = {},
             break;
           }
         }
+    if (p.choice == "mr")
+      for (size_t i = 0; i < p.minus.factors.size(); ++i) {
+        auto &f = p.minus.factors[i];
+        if (!f.proven && (!f.helper || prove_helpers) && f.structure &&
+            f.q < t->v) {
+          Side tmp = p.minus;
+          tmp.factors[i].proven = true;
+          tmp.F = fast_mul(tmp.F, powz(f.q, f.exponent));
+          if (select_bls5_subset(tmp, t->v).eval.bound_ok) {
+            p.choice = "recursive-bls5";
+            break;
+          }
+        }
+      }
+    if (p.choice == "mr")
+      for (size_t i = 0; i < p.plus.factors.size(); ++i) {
+        auto &f = p.plus.factors[i];
+        if (!f.proven && (!f.helper || prove_helpers) && f.structure &&
+            f.q < t->v) {
+          Side tmp = p.plus;
+          tmp.factors[i].proven = true;
+          tmp.F = fast_mul(tmp.F, powz(f.q, f.exponent));
+          if (select_bls19_subset(tmp, t->v).eval.bound_ok) {
+            p.choice = "recursive-bls19";
+            break;
+          }
+        }
+      }
   }
   return p;
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0 (2026-12-29)
+
+- **BLS75 Cubic-Root Deterministic Primality Proofs (33.33%–50% Factor Threshold)**:
+  - Implemented **BLS75 Theorem 5 (`N-1` cubic)** (`--algorithm bls5`, auto-selected by `auto`/`prove` when `F_1^2 <= N` and `F_1` reaches the cubic bound): enforces mandatory full `2^{v_2(N-1)}` (`F_1` even) and `gcd(F_1, R_1) == 1`, certifies minimal factor subset via shared-exponent-tree `run_pocklington_core()`, checks exact `N < (B_1 F_1 + 1)(2 F_1^2 + (r - B_1) F_1 + 1)` (`B_1 = 1`) and signed discriminant `Delta = r^2 - 8s` non-square (explicitly factoring and refuting composites when `Delta = t^2`).
+  - Implemented **BLS75 Theorem 17/19 (`N+1` cubic)** (`--algorithm bls17`/`bls19`, auto-selected by `auto`/`prove`): enforces mandatory full `2^{v_2(N+1)}` (`F_2 >= 4` even) and `gcd(F_2, R_2) == 1`, certifies minimal same-sequence Lucas subset via `run_morrison_core()`, checks exact two-branch cubic bound `N < min((B_2 F_2 + 1)(2 F_2^2 + (B_2 + r) F_2 - 1), (B_2 F_2 - 1)(4 F_2^2 + (B_2 - r) F_2 + 1))` and **both** signed remainder discriminants `Delta_+ = r^2 + 8s` (`k = 0`) and `Delta_- = (2 F_2 - r)^2 + 8(s + 1)` (`k = -1`), eliminating `r ~ 2 F_2` bound collapse and `k = -1` composite false positives.
+  - Added `fast_isqrt()` (`mpz_sqrt` under GMP; O(n log n) precision-doubling Newton via `fast_divmod` on Windows) and O(1)/zero-copy modular QR pre-filtered `is_perfect_square()`, plus full auditable theorem/bound/discriminant fields in `--json` / `--output-cert` / `--plan` (`cubic_sufficient`).
+- **Additive AST Common-Factor Extraction & Bug Fix**:
+  - Upgraded `analyze_side()` (`src/analysis.hpp`) to flatten additive `+/-` expressions (`10^(2m) + C*10^(m-r) + 1`, `10^(2m) - C*10^(m-r) - 1`, `1 + A + B`, `10^2718281 - 5*10^1631138 - 5*10^1087142 - 1`, including `>64`-bit coefficients), intersect per-term proven small prime-power valuations, verify via a single `fast_divmod` (`rem == 0`), and strip any residual sum valuation in milliseconds (79 ms on 325,799 digits; 209 ms on 2.72M digits).
+  - Fixed explicit `--algorithm pocklington`/`bls5` on Proth numbers (e.g., `65537`) skipping `analyze_side(t, -1)` due to `is_proth` early return.
+- **Validation**:
+  - Expanded `--self-test` to **381/381 PASS** (both Linux & Windows RTX 4060 `sm_89` + unified), added `tests/test_bls75_cubic.py` (**52/52 PASS**, incl. end-to-end GPU proof of 325,799-digit palindromic prime `10^325798+31622522613*10^162894+1`, 2,001d palindrome, 4 `N+1` BLS19 primes with `--verify` & independent `gmpy2` checks, 40%-factored 61d×66d semiprime square-discriminant refutations, and 31.65% below-cubic boundary tests), plus full original regression suites green (`validate.py` 181/181, `test_structural_analysis.py` 29/29, `test_morrison.py` 8/8, `test_proof_chains.py` 20/20) and 0-spill / 0-LOCAL / 0-STACK across all 10 release binaries.
+
 ## 2.0.0 (2026-12-24)
 
 - **Balanced-Signed 2.5-Conv & NTT Architecture**:
